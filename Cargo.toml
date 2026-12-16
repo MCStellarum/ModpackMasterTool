@@ -1,0 +1,25 @@
+[package]
+name = "kubequest"
+version = "0.1.0"
+edition = "2021"
+description = "Rust tool for building KubeJS scripts and FTBQuests for Minecraft modpacks"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["all_loaders"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+regex = "1"
+indexmap = { version = "2", features = ["serde"] }
+open = "5"
+
+[profile.release]
+opt-level = 2

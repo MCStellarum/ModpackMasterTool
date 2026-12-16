@@ -1,0 +1,306 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+use regex::Regex;
+
+use super::jar::JarModInfo;
+use super::modlist::ModEntry;
+
+#[derive(Debug, Clone, Default)]
+pub struct ModIndex {
+    pub mods: Vec<ModRecord>,
+    pub by_mod_id: BTreeMap<String, usize>,
+    /// namespace/modid -> item ids
+    pub items_by_mod: BTreeMap<String, BTreeSet<String>>,
+    /// item_id -> display name (from lang where available)
+    pub item_names: BTreeMap<String, String>,
+    /// item_id -> asset/texture source paths
+    pub item_assets: BTreeMap<String, Vec<PathBuf>>,
+    /// namespaces seen in scripts/assets
+    pub namespaces_seen: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModRecord {
+    pub mod_id: String,          // best key (jar modid or slug or normalized name)
+    pub name: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub url: Option<String>,
+    pub jar_path: Option<PathBuf>,
+    pub icon_path: Option<String>,
+    pub source: ModSource,
+    pub item_count: usize,
+    pub script_ref_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ModSource {
+    #[default]
+    Unknown,
+    Jar,
+    Modlist,
+    Both,
+}
+
+impl ModIndex {
+    pub fn build(
+        mod_entries: &[ModEntry],
+        jar_mods: &[JarModInfo],
+        kubejs_root: Option<&Path>,
+    ) -> Self {
+        let mut idx = ModIndex::default();
+
+        // Seed from jars (best mod_id source)
+        for j in jar_mods {
+            let mod_id = j.mod_id.clone()
+                .or_else(|| j.name.as_ref().map(|n| slugify(n)))
+                .unwrap_or_else(|| slugify(j.jar_path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown")));
+            let rec = ModRecord {
+                mod_id: mod_id.clone(),
+                name: j.name.clone().unwrap_or_else(|| mod_id.clone()),
+                version: j.version.clone(),
+                author: None,
+                url: None,
+                jar_path: Some(j.jar_path.clone()),
+                icon_path: j.icon_path.clone(),
+                source: ModSource::Jar,
+                item_count: 0,
+                script_ref_count: 0,
+            };
+            idx.insert_or_merge(rec);
+        }
+
+        // Merge modlist entries (names/urls/authors/slugs)
+        for m in mod_entries {
+            let key = m.slug.clone().unwrap_or_else(|| slugify(&m.name));
+            let rec = ModRecord {
+                mod_id: key.clone(),
+                name: m.name.clone(),
+                version: None,
+                author: m.author.clone(),
+                url: m.url.clone(),
+                jar_path: None,
+                icon_path: None,
+                source: ModSource::Modlist,
+                item_count: 0,
+                script_ref_count: 0,
+            };
+            idx.insert_or_merge(rec);
+        }
+
+        // Scan kubejs for item ids / assets / names
+        if let Some(root) = kubejs_root {
+            idx.scan_kubejs(root);
+        }
+
+        // Ensure a mod record exists for namespaces seen
+        let namespaces: Vec<String> = idx.namespaces_seen.iter().cloned().collect();
+        for ns in namespaces {
+            if !idx.by_mod_id.contains_key(&ns) {
+                let count = idx.items_by_mod.get(&ns).map(|s| s.len()).unwrap_or(0);
+                let rec = ModRecord {
+                    mod_id: ns.clone(),
+                    name: ns.clone(),
+                    source: ModSource::Unknown,
+                    item_count: count,
+                    ..Default::default()
+                };
+                idx.insert_or_merge(rec);
+            }
+        }
+
+        // Update counts
+        idx.refresh_counts();
+
+        // Sort mods by name
+        idx.mods.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.mod_id.cmp(&b.mod_id)));
+        idx.rebuild_map();
+
+        idx
+    }
+
+    fn insert_or_merge(&mut self, rec: ModRecord) {
+        let key = rec.mod_id.to_lowercase();
+        if let Some(&i) = self.by_mod_id.get(&key) {
+            let existing = &mut self.mods[i];
+            // merge
+            if existing.name == existing.mod_id && rec.name != rec.mod_id { existing.name = rec.name.clone(); }
+            if existing.version.is_none() { existing.version = rec.version.clone(); }
+            if existing.author.is_none() { existing.author = rec.author.clone(); }
+            if existing.url.is_none() { existing.url = rec.url.clone(); }
+            if existing.jar_path.is_none() { existing.jar_path = rec.jar_path.clone(); }
+            if existing.icon_path.is_none() { existing.icon_path = rec.icon_path.clone(); }
+            existing.source = match (&existing.source, &rec.source) {
+                (ModSource::Jar, ModSource::Modlist) | (ModSource::Modlist, ModSource::Jar) => ModSource::Both,
+                (ModSource::Unknown, s) => s.clone(),
+                (s, ModSource::Unknown) => s.clone(),
+                (s, _) => s.clone(),
+            };
+        } else {
+            let i = self.mods.len();
+            self.by_mod_id.insert(key, i);
+            self.mods.push(rec);
+        }
+    }
+
+    fn rebuild_map(&mut self) {
+        self.by_mod_id.clear();
+        for (i, m) in self.mods.iter().enumerate() {
+            self.by_mod_id.insert(m.mod_id.to_lowercase(), i);
+        }
+    }
+
+    fn refresh_counts(&mut self) {
+        // clone to avoid borrow issues
+        let items_by_mod = self.items_by_mod.clone();
+        let script_counts = self.script_ref_counts();
+        // we need to rebuild map for lookup
+        let mut map: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, m) in self.mods.iter().enumerate() { map.insert(m.mod_id.to_lowercase(), i); }
+        for (ns, items) in &items_by_mod {
+            if let Some(&i) = map.get(&ns.to_lowercase()) {
+                self.mods[i].item_count = items.len();
+            }
+        }
+        for (ns, c) in script_counts {
+            if let Some(&i) = map.get(&ns.to_lowercase()) {
+                self.mods[i].script_ref_count = c;
+            }
+        }
+    }
+
+    fn script_ref_counts(&self) -> BTreeMap<String, usize> {
+        // item_count doubles as script ref indicator; keep separate if we tracked refs, but use items_by_mod size
+        let mut out = BTreeMap::new();
+        for (ns, items) in &self.items_by_mod {
+            out.insert(ns.clone(), items.len());
+        }
+        out
+    }
+
+    fn scan_kubejs(&mut self, root: &Path) {
+        let id_re = Regex::new(r#"\b([a-z0-9_.-]+):([a-z0-9_./-]+)\b"#).unwrap();
+        // scan scripts for item ids
+        for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if !p.is_file() { continue; }
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+
+            if matches!(ext.as_str(), "js" | "ts") {
+                if let Ok(text) = std::fs::read_to_string(p) {
+                    for cap in id_re.captures_iter(&text) {
+                        let ns = cap.get(1).unwrap().as_str().to_string();
+                        let path = cap.get(2).unwrap().as_str().to_string();
+                        // filter out obvious non-ids (like http:, https: are unlikely here)
+                        if ns == "http" || ns == "https" || ns == "file" { continue; }
+                        if ns.len() > 40 || path.is_empty() { continue; }
+                        let full = format!("{}:{}", ns, path);
+                        self.namespaces_seen.insert(ns.clone());
+                        self.items_by_mod.entry(ns).or_default().insert(full);
+                    }
+                }
+            }
+
+            // lang files for names
+            if ext == "json" && rel.contains("lang/") && rel.ends_with("en_us.json") {
+                if let Ok(text) = std::fs::read_to_string(p) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(obj) = v.as_object() {
+                            for (k, val) in obj {
+                                if let Some(name) = val.as_str() {
+                                    // keys like item.kubejs.foo, block.kubejs.foo, block.mod.id
+                                    if let Some(item_id) = lang_key_to_id(k) {
+                                        self.item_names.insert(item_id.clone(), name.to_string());
+                                        let ns = item_id.split(':').next().unwrap_or("").to_string();
+                                        if !ns.is_empty() {
+                                            self.namespaces_seen.insert(ns.clone());
+                                            self.items_by_mod.entry(ns).or_default().insert(item_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // textures/assets: kubejs/assets/<ns>/textures/item|block/*.png
+            if ext == "png" && rel.starts_with("assets/") {
+                let parts: Vec<&str> = rel.split('/').collect();
+                if parts.len() >= 4 {
+                    let ns = parts[1].to_string();
+                    self.namespaces_seen.insert(ns.clone());
+                    // try to infer item id from texture path
+                    // assets/<ns>/textures/item/<name>.png or textures/block/<name>.png
+                    if parts.len() >= 5 && parts[2] == "textures" && (parts[3] == "item" || parts[3] == "block") {
+                        let name = parts.last().unwrap_or(&"").trim_end_matches(".png");
+                        if !name.is_empty() {
+                            let item_id = format!("{}:{}", ns, name);
+                            self.items_by_mod.entry(ns).or_default().insert(item_id.clone());
+                            self.item_assets.entry(item_id).or_default().push(p.to_path_buf());
+                        }
+                    }
+                }
+            }
+
+            // model jsons: assets/<ns>/models/item/<name>.json
+            if ext == "json" && rel.contains("/models/item/") {
+                let parts: Vec<&str> = rel.split('/').collect();
+                if parts.len() >= 5 {
+                    let ns = parts[1].to_string();
+                    let name = parts.last().unwrap_or(&"").trim_end_matches(".json");
+                    if !name.is_empty() {
+                        let item_id = format!("{}:{}", ns, name);
+                        self.namespaces_seen.insert(ns.clone());
+                        self.items_by_mod.entry(ns).or_default().insert(item_id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn mods_filtered(&self, filter: &str) -> Vec<&ModRecord> {
+        let f = filter.to_lowercase();
+        self.mods.iter().filter(|m| {
+            if f.is_empty() { return true; }
+            let hay = format!("{} {} {} {}", m.name, m.mod_id, m.author.as_deref().unwrap_or(""), m.url.as_deref().unwrap_or("")).to_lowercase();
+            hay.contains(&f)
+        }).collect()
+    }
+
+    pub fn items_for_mod(&self, mod_id: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.items_by_mod.get(mod_id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+}
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() { out.push(c); }
+        else if c == '-' || c == '_' || c == ' ' || c == '.' { if !out.ends_with('_') { out.push('_'); } }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn lang_key_to_id(key: &str) -> Option<String> {
+    // common forms: item.kubejs.my_item, block.kubejs.my_block, item.modid.name
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.len() >= 3 {
+        let kind = parts[0];
+        if kind == "item" || kind == "block" {
+            let ns = parts[1];
+            let name = parts[2..].join("_");
+            if !ns.is_empty() && !name.is_empty() {
+                return Some(format!("{}:{}", ns, name));
+            }
+        }
+    }
+    None
+}
