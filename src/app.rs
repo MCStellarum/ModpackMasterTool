@@ -887,7 +887,7 @@ impl KubeQuestApp {
         let mut open_script: Option<usize> = None;
         let mut do_create_script = false;
 
-        egui::SidePanel::left("kubejs_list").resizable(true).default_width(320.0).show_inside(ui, |ui| {
+        egui::SidePanel::left("kubejs_list").resizable(true).default_width(320.0).width_range(80.0..=1600.0).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Filter:");
                 ui.text_edit_singleline(&mut self.script_filter);
@@ -1037,7 +1037,7 @@ impl KubeQuestApp {
         let file_list: Vec<(usize, String, QuestFileKind, usize, crate::quests::model::FileFormat)> = self.quest_files.iter().enumerate()
             .map(|(i, f)| (i, f.display_title(), f.kind.clone(), f.quest_count(), f.format)).collect();
 
-        egui::SidePanel::left("quests_files").resizable(true).default_width(320.0).show_inside(ui, |ui| {
+        egui::SidePanel::left("quests_files").resizable(true).default_width(320.0).width_range(80.0..=1600.0).show_inside(ui, |ui| {
             ui.label("Chapters / pages");
             ui.small("Select a chapter to view its map. Quests are grouped under their chapter.");
             ui.separator();
@@ -1111,7 +1111,7 @@ impl KubeQuestApp {
             });
         });
 
-        egui::SidePanel::right("quest_detail").resizable(true).default_width(470.0).show_inside(ui, |ui| {
+        egui::SidePanel::right("quest_detail").resizable(true).default_width(470.0).width_range(80.0..=1600.0).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Editor").strong());
                 if self.quest_editor_dirty { ui.colored_label(egui::Color32::YELLOW, "unsaved changes"); }
@@ -1208,7 +1208,8 @@ impl KubeQuestApp {
                         });
                         ui.add_space(6.0);
                     }
-                    egui::ScrollArea::vertical().auto_shrink([false,false]).id_salt("quest_list").show(ui, |ui| {
+                    ui.label(egui::RichText::new("Quest list").small().weak());
+                    egui::ScrollArea::vertical().auto_shrink([false,false]).id_salt("quest_list").max_height(ui.available_height().max(120.0)).show(ui, |ui| {
                         egui::Grid::new("quest_grid").striped(true).min_col_width(40.0).show(ui, |ui| {
                             ui.strong("#"); ui.strong("ID"); ui.strong("Title"); ui.strong("Icon"); ui.strong("Pos"); ui.strong("Deps"); ui.strong("Tasks"); ui.strong("Rewards"); ui.end_row();
                             for q in &summaries {
@@ -1780,17 +1781,23 @@ impl KubeQuestApp {
     }
 
     fn quest_map_ui(&mut self, ui: &mut egui::Ui, quests: &[crate::quests::model::QuestSummary], map_images: &[QuestMapImage], asset_roots: &[PathBuf]) -> Option<usize> {
-        let desired = egui::vec2(ui.available_width().max(300.0), 320.0);
+        let id = ui.id().with("quest_map_state");
+        #[derive(Clone, Copy)]
+        struct MapState { pan: egui::Vec2, zoom: f32, height: f32 }
+        impl Default for MapState { fn default() -> Self { Self { pan: egui::Vec2::ZERO, zoom: 28.0, height: 320.0 } } }
+        let mut state = ui.ctx().data_mut(|d| d.get_temp::<MapState>(id)).unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            ui.label("Map height");
+            ui.add(egui::DragValue::new(&mut state.height).range(120.0..=1200.0).speed(1.0));
+            if ui.small_button("Reset view").clicked() { state.pan = egui::Vec2::ZERO; state.zoom = 28.0; }
+        });
+
+        let desired = egui::vec2(ui.available_width().max(200.0), state.height.clamp(120.0, 1200.0));
         let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 24, 30));
         painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_gray(70)), egui::StrokeKind::Inside);
-
-        let id = ui.id().with("quest_map_state");
-        #[derive(Clone, Copy)]
-        struct MapState { pan: egui::Vec2, zoom: f32 }
-        impl Default for MapState { fn default() -> Self { Self { pan: egui::Vec2::ZERO, zoom: 28.0 } } }
-        let mut state = ui.ctx().data_mut(|d| d.get_temp::<MapState>(id)).unwrap_or_default();
 
         if resp.dragged() { state.pan += resp.drag_delta(); }
         if resp.hovered() {
@@ -2028,7 +2035,7 @@ impl KubeQuestApp {
         let mut mod_ids: Vec<String> = self.mod_index.items_by_mod.keys().cloned().collect();
         mod_ids.sort();
 
-        egui::SidePanel::left("items_groups").resizable(true).default_width(280.0).show_inside(ui, |ui| {
+        egui::SidePanel::left("items_groups").resizable(true).default_width(280.0).width_range(80.0..=1600.0).show_inside(ui, |ui| {
             ui.label("Mod / namespace groups");
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
