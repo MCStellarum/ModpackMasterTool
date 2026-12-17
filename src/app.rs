@@ -91,6 +91,7 @@ pub struct KubeQuestApp {
     icon_loading_total: usize,
     icon_loading_done: usize,
     is_loading_modpack: bool,
+    selected_quest_image: Option<usize>,
 }
 
 
@@ -154,6 +155,7 @@ impl KubeQuestApp {
             icon_loading_total: 0,
             icon_loading_done: 0,
             is_loading_modpack: false,
+            selected_quest_image: None,
         };
 
         app.refresh_scanned_instances();
@@ -191,6 +193,7 @@ impl KubeQuestApp {
             self.selected_quest = None;
             self.selected_task = None;
             self.selected_reward = None;
+            self.selected_quest_image = None;
             self.quest_editor_raw.clear();
             self.quest_editor_dirty = false;
             self.reload_selected_quest_editor();
@@ -1097,6 +1100,7 @@ impl KubeQuestApp {
                                 self.selected_quest = None;
                                 self.selected_task = None;
                                 self.selected_reward = None;
+                                self.selected_quest_image = None;
                                 self.reload_selected_quest_editor();
                                 self.quest_message.clear();
                             }
@@ -1714,13 +1718,20 @@ impl KubeQuestApp {
                 ui.small("No chapter images[] on this file.");
             } else {
                 egui::ScrollArea::vertical().id_salt("quest_images_assets").max_height(240.0).show(ui, |ui| {
-                    for (label, path) in &images {
+                    for (img_idx, (label, path)) in images.iter().enumerate() {
                         if !filter.is_empty() && !label.to_lowercase().contains(&filter) { continue; }
-                        ui.group(|ui| {
+                        let selected = self.selected_quest_image == Some(img_idx);
+                        let frame = if selected { egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(120,200,255))) } else { egui::Frame::group(ui.style()) };
+                        frame.show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 if ui.small_button("Copy path").clicked() {
                                     ui.ctx().copy_text(path.clone());
                                     self.status = format!("Copied asset path: {}", path);
+                                }
+                                if ui.small_button(if selected { "Selected" } else { "Select on map" }).clicked() {
+                                    self.selected_quest_image = Some(img_idx);
+                                    self.selected_quest = None;
+                                    self.status = format!("Selected chapter image #{}", img_idx);
                                 }
                                 ui.monospace(path);
                             });
@@ -1749,6 +1760,10 @@ impl KubeQuestApp {
                         if !filter.is_empty() && !icon.to_lowercase().contains(&filter) { continue; }
                         ui.horizontal(|ui| {
                             if ui.small_button("Copy").clicked() { ui.ctx().copy_text(icon.clone()); }
+                            if let Some(icon_path) = resolve_item_icon_path_cached(&mut self.icon_texture_cache, &asset_roots, icon) {
+                                let uri = format!("file://{}", icon_path.display());
+                                ui.add(egui::Image::new(uri).fit_to_exact_size(egui::vec2(18.0,18.0)));
+                            }
                             ui.monospace(icon);
                         });
                     }
@@ -1814,70 +1829,32 @@ impl KubeQuestApp {
         }
         painter.text(to_screen(0.0, 0.0) + egui::vec2(4.0, 4.0), egui::Align2::LEFT_TOP, "0,0", egui::FontId::proportional(10.0), egui::Color32::from_gray(160));
 
+        let prev_clip = ui.clip_rect();
+        ui.set_clip_rect(rect);
+
         // chapter art images (FTBQuests images[]). Coordinates/sizes are in quest-space units (1.0 = 1 grid).
-        for img in map_images {
+        for (img_idx, img) in map_images.iter().enumerate() {
             let Some(resolved) = resolve_asset_path(asset_roots, &img.path) else { continue; };
-            let center = to_screen(img.x, img.y);
+            let center_pt = to_screen(img.x, img.y);
             let size = egui::vec2((img.w as f32) * state.zoom, (img.h as f32) * state.zoom);
             if size.x.abs() < 1.0 || size.y.abs() < 1.0 { continue; }
-            let img_rect = egui::Rect::from_center_size(center, size);
+            let img_rect = egui::Rect::from_center_size(center_pt, size);
             if !img_rect.intersects(rect) { continue; }
+            let selected_img = self.selected_quest_image == Some(img_idx);
             // Only draw unrotated images for now; rotated images are listed in the assets panel.
             if img.rotation.abs() < 0.001 {
                 let uri = format!("file://{}", resolved.display());
-                egui::Image::new(uri).paint_at(ui, img_rect);
+                egui::Image::new(uri)
+                    .fit_to_exact_size(img_rect.size())
+                    .paint_at(ui, img_rect);
             } else {
-                // fallback marker
                 painter.rect_stroke(img_rect, 2.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(140, 120, 90)), egui::StrokeKind::Inside);
                 painter.text(img_rect.min + egui::vec2(4.0,4.0), egui::Align2::LEFT_TOP, format!("rotated image: {}", img.path), egui::FontId::proportional(10.0), egui::Color32::from_gray(200));
             }
-        }
-
-        // nodes (drawn over art)
-        let mut clicked: Option<usize> = None;
-        let pointer = resp.interact_pointer_pos();
-        for q in quests {
-        let pos = to_screen(q.x, q.y);
-        if !rect.expand(10.0).contains(pos) { continue; }
-        let selected = self.selected_quest == Some(q.index);
-        let stroke = if selected { egui::Color32::WHITE } else { egui::Color32::from_gray(170) };
-        let node_rect = egui::Rect::from_center_size(pos, egui::vec2(24.0, 24.0));
-        let mut drew_icon = false;
-        if !q.icon.is_empty() {
-            if let Some(icon_path) = resolve_item_icon_path_cached(&mut self.icon_texture_cache, asset_roots, &q.icon) {
-                let uri = format!("file://{}", icon_path.display());
-                egui::Image::new(uri)
-                    .fit_to_exact_size(node_rect.shrink(2.0).size())
-                    .paint_at(ui, node_rect.shrink(2.0));
-                painter.rect_stroke(node_rect, 2.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-                drew_icon = true;
-            } else {
-                // show short icon text hint when texture not found
-                let short = q.icon.split(':').nth(1).unwrap_or(q.icon.as_str());
-                let short = short.split('{').next().unwrap_or(short);
-                let short = if short.len() > 4 { &short[..4] } else { short };
-                painter.rect_filled(node_rect, 3.0, egui::Color32::from_rgb(70, 75, 95));
-                painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-                painter.text(node_rect.center(), egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(9.0), egui::Color32::from_gray(220));
-                drew_icon = true;
+            if selected_img {
+                painter.rect_stroke(img_rect, 0.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 200, 255)), egui::StrokeKind::Inside);
             }
         }
-            if !drew_icon {
-                let fill = if selected { egui::Color32::from_rgb(90, 180, 130) } else { egui::Color32::from_rgb(80, 90, 110) };
-                painter.rect_filled(node_rect, 3.0, fill);
-                painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-            }
-            if let Some(pp) = pointer {
-                if resp.clicked() && node_rect.expand(2.0).contains(pp) {
-                    clicked = Some(q.index);
-                }
-            }
-            if selected {
-                let name = if q.title.is_empty() { q.id.as_str() } else { q.title.as_str() };
-                painter.text(pos + egui::vec2(14.0, -12.0), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(11.0), egui::Color32::from_gray(230));
-            }
-        }
-
 
         // dependency lines
         let mut by_id: std::collections::HashMap<&str, (f64,f64)> = std::collections::HashMap::new();
@@ -1890,6 +1867,79 @@ impl KubeQuestApp {
                     painter.line_segment([b, a], egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 110, 140)));
                 }
             }
+        }
+
+        // nodes (drawn over art)
+        let mut clicked: Option<usize> = None;
+        let mut clicked_image: Option<usize> = None;
+        let pointer = resp.interact_pointer_pos();
+        for q in quests {
+            let pos = to_screen(q.x, q.y);
+            if !rect.expand(10.0).contains(pos) { continue; }
+            let selected = self.selected_quest == Some(q.index);
+            let stroke = if selected { egui::Color32::WHITE } else { egui::Color32::from_gray(170) };
+            let node_rect = egui::Rect::from_center_size(pos, egui::vec2(24.0, 24.0));
+            let mut drew_icon = false;
+            if !q.icon.is_empty() {
+                if let Some(icon_path) = resolve_item_icon_path_cached(&mut self.icon_texture_cache, asset_roots, &q.icon) {
+                    let uri = format!("file://{}", icon_path.display());
+                    egui::Image::new(uri)
+                        .fit_to_exact_size(node_rect.shrink(2.0).size())
+                        .paint_at(ui, node_rect.shrink(2.0));
+                    painter.rect_stroke(node_rect, 2.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+                    drew_icon = true;
+                } else {
+                    // Missing icon: purple question-mark box (FTBQuests-style fallback).
+                    painter.rect_filled(node_rect, 3.0, egui::Color32::from_rgb(74, 32, 96));
+                    painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(170, 90, 200) }), egui::StrokeKind::Inside);
+                    painter.text(node_rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), egui::Color32::from_rgb(220, 160, 255));
+                    drew_icon = true;
+                }
+            }
+            if !drew_icon {
+                // default to purple question-mark for missing icon
+                painter.rect_filled(node_rect, 3.0, egui::Color32::from_rgb(74, 32, 96));
+                painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(170, 90, 200) }), egui::StrokeKind::Inside);
+                painter.text(node_rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), egui::Color32::from_rgb(220, 160, 255));
+            }
+            if let Some(pp) = pointer {
+                if resp.clicked() && node_rect.expand(2.0).contains(pp) {
+                    clicked = Some(q.index);
+                }
+            }
+            if selected {
+                let name = if q.title.is_empty() { q.id.as_str() } else { q.title.as_str() };
+                painter.text(pos + egui::vec2(14.0, -12.0), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(11.0), egui::Color32::from_gray(230));
+            }
+        }
+
+        // image click selection (only if no quest node was clicked)
+        if clicked.is_none() {
+            if let Some(pp) = pointer {
+                if resp.clicked() {
+                    for (img_idx, img) in map_images.iter().enumerate().rev() {
+                        let center_pt = to_screen(img.x, img.y);
+                        let size = egui::vec2((img.w as f32) * state.zoom, (img.h as f32) * state.zoom);
+                        let img_rect = egui::Rect::from_center_size(center_pt, size);
+                        if img_rect.contains(pp) {
+                            clicked_image = Some(img_idx);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        ui.set_clip_rect(prev_clip);
+
+        if let Some(idx) = clicked_image {
+            self.selected_quest_image = Some(idx);
+            self.selected_quest = None;
+            self.selected_task = None;
+            self.selected_reward = None;
+            self.status = format!("Selected chapter image #{}", idx);
+        } else if clicked.is_some() {
+            self.selected_quest_image = None;
         }
 
         clicked
