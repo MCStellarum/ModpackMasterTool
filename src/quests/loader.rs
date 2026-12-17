@@ -8,11 +8,13 @@ pub fn load_quests_dir(dir: &Path) -> Result<Vec<QuestFile>> {
     let mut out = Vec::new();
     if !dir.exists() { return Ok(out); }
 
+    let lang = load_lang_map(dir);
+
     // data file
     for name in ["data.snbt", "data.json5", "data.json"] {
         let p = dir.join(name);
         if p.exists() {
-            if let Ok(qf) = load_one(&p, QuestFileKind::Data) { out.push(qf); }
+            if let Ok(qf) = load_one(&p, QuestFileKind::Data, &lang) { out.push(qf); }
             break;
         }
     }
@@ -20,7 +22,7 @@ pub fn load_quests_dir(dir: &Path) -> Result<Vec<QuestFile>> {
     for name in ["chapter_groups.snbt", "chapter_groups.json5", "chapter_groups.json"] {
         let p = dir.join(name);
         if p.exists() {
-            if let Ok(qf) = load_one(&p, QuestFileKind::ChapterGroups) { out.push(qf); }
+            if let Ok(qf) = load_one(&p, QuestFileKind::ChapterGroups, &lang) { out.push(qf); }
             break;
         }
     }
@@ -31,7 +33,7 @@ pub fn load_quests_dir(dir: &Path) -> Result<Vec<QuestFile>> {
         for entry in WalkDir::new(&chapters).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()) {
             let p = entry.path();
             if is_quest_file(p) {
-                match load_one(p, QuestFileKind::Chapter) {
+                match load_one(p, QuestFileKind::Chapter, &lang) {
                     Ok(qf) => out.push(qf),
                     Err(e) => eprintln!("Failed to parse {}: {e:#}", p.display()),
                 }
@@ -45,7 +47,7 @@ pub fn load_quests_dir(dir: &Path) -> Result<Vec<QuestFile>> {
         for entry in WalkDir::new(&rewards).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()) {
             let p = entry.path();
             if is_quest_file(p) {
-                match load_one(p, QuestFileKind::RewardTable) {
+                match load_one(p, QuestFileKind::RewardTable, &lang) {
                     Ok(qf) => out.push(qf),
                     Err(e) => eprintln!("Failed to parse {}: {e:#}", p.display()),
                 }
@@ -53,13 +55,13 @@ pub fn load_quests_dir(dir: &Path) -> Result<Vec<QuestFile>> {
         }
     }
 
-    // lang (snbt/json/json5; sometimes dirs contain nested files - load recursively but keep shallow)
-    let lang = dir.join("lang");
-    if lang.exists() {
-        for entry in WalkDir::new(&lang).min_depth(1).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+    // lang files themselves (kept for viewing/editing)
+    let lang_dir = dir.join("lang");
+    if lang_dir.exists() {
+        for entry in WalkDir::new(&lang_dir).min_depth(1).max_depth(3).into_iter().filter_map(|e| e.ok()) {
             let p = entry.path();
             if p.is_file() && is_quest_file(p) {
-                match load_one(p, QuestFileKind::Lang) {
+                match load_one(p, QuestFileKind::Lang, &lang) {
                     Ok(qf) => out.push(qf),
                     Err(e) => eprintln!("Failed to parse lang {}: {e:#}", p.display()),
                 }
@@ -97,11 +99,11 @@ fn detect_format(path: &Path) -> FileFormat {
     }
 }
 
-fn load_one(path: &Path, kind: QuestFileKind) -> Result<QuestFile> {
+fn load_one(path: &Path, kind: QuestFileKind, lang: &std::collections::HashMap<String, String>) -> Result<QuestFile> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading {}", path.display()))?;
     let format = detect_format(path);
-    let root = match format {
+    let mut root = match format {
         FileFormat::Snbt => snbt::parse(&text)
             .with_context(|| format!("parsing snbt {}", path.display()))?,
         FileFormat::Json => {
@@ -116,7 +118,110 @@ fn load_one(path: &Path, kind: QuestFileKind) -> Result<QuestFile> {
             json_to_snbt(v)
         }
     };
-    Ok(QuestFile { path: path.to_path_buf(), root, kind, format })
+
+    Ok(QuestFile { path: path.to_path_buf(), root, kind, format, lang: lang.clone() })
+}
+
+fn load_lang_map(dir: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let lang_dir = dir.join("lang");
+    if !lang_dir.exists() { return map; }
+
+    // Prefer en_us, then others.
+    let mut files: Vec<std::path::PathBuf> = WalkDir::new(&lang_dir).min_depth(1).into_iter()
+        .filter_map(|e| e.ok())
+        .map(|e| e.into_path())
+        .filter(|p| p.is_file() && is_quest_file(p))
+        .collect();
+    files.sort_by_key(|p| {
+        let name = p.to_string_lossy().to_lowercase();
+        if name.contains("en_us") { 0 } else { 1 }
+    });
+
+    for path in files {
+        let text = match std::fs::read_to_string(&path) { Ok(t) => t, Err(_) => continue };
+        let value = match detect_format(&path) {
+            FileFormat::Snbt => snbt::parse(&text).ok(),
+            FileFormat::Json => serde_json::from_str::<serde_json::Value>(&text).ok().map(json_to_snbt),
+            FileFormat::Json5 => json5::from_str::<serde_json::Value>(&text).ok().map(json_to_snbt),
+        };
+        let Some(value) = value else { continue; };
+        if let Some(entries) = value.as_compound() {
+            for (k, v) in entries {
+                if map.contains_key(k) { continue; }
+                if let Some(s) = lang_value_to_string(v) {
+                    map.insert(k.clone(), s);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn lang_value_to_string(v: &SnbtValue) -> Option<String> {
+    match v {
+        SnbtValue::String(s) => Some(s.clone()),
+        SnbtValue::List(items) => {
+            let mut parts: Vec<String> = Vec::new();
+            for it in items {
+                if let Some(s) = it.as_str() { parts.push(s.to_string()); }
+            }
+            if parts.is_empty() { None } else { Some(parts.join("\n")) }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_lang_in_value(v: &mut SnbtValue, lang: &std::collections::HashMap<String, String>) {
+    match v {
+        SnbtValue::Compound(entries) => {
+            for (k, vv) in entries.iter_mut() {
+                if k == "title" || k == "subtitle" || k == "description" || k == "text" {
+                    resolve_lang_string_field(vv, lang);
+                } else {
+                    resolve_lang_in_value(vv, lang);
+                }
+            }
+        }
+        SnbtValue::List(items) => {
+            for it in items.iter_mut() { resolve_lang_in_value(it, lang); }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_lang_string_field(v: &mut SnbtValue, lang: &std::collections::HashMap<String, String>) {
+    match v {
+        SnbtValue::String(s) => {
+            let trimmed = s.trim();
+            if let Some(key) = trimmed.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+                if let Some(real) = lang.get(key) {
+                    *s = real.clone();
+                }
+            } else if let Some(real) = lang.get(trimmed) {
+                // some packs may store raw key
+                *s = real.clone();
+            }
+        }
+        SnbtValue::List(items) => {
+            for it in items.iter_mut() {
+                if let SnbtValue::String(s) = it {
+                    let trimmed = s.trim();
+                    if let Some(key) = trimmed.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+                        if let Some(real) = lang.get(key) {
+                            *s = real.clone();
+                        }
+                    } else if let Some(real) = lang.get(trimmed) {
+                        *s = real.clone();
+                    }
+                } else {
+                    resolve_lang_in_value(it, lang);
+                }
+            }
+        }
+        SnbtValue::Compound(_) => resolve_lang_in_value(v, lang),
+        _ => {}
+    }
 }
 
 pub fn save_quest_file(qf: &QuestFile) -> Result<()> {

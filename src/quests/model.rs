@@ -34,6 +34,7 @@ pub struct QuestFile {
     pub root: SnbtValue,
     pub kind: QuestFileKind,
     pub format: FileFormat,
+    pub lang: std::collections::HashMap<String, String>,
 }
 
 impl QuestFile {
@@ -45,20 +46,50 @@ impl QuestFile {
         match &self.kind {
             QuestFileKind::Chapter => {
                 let fname = self.file_name();
-                let title = self.root.get_str("title").unwrap_or(&fname);
-                if title.starts_with('{') && title.ends_with('}') {
-                    format!("{}  {}", fname, title)
+                let title = self.resolved_title().unwrap_or_else(|| fname.clone());
+                if title == fname {
+                    fname
                 } else {
                     format!("{}  ({})", fname, title)
                 }
             }
             QuestFileKind::RewardTable => {
                 let fname = self.file_name();
-                let title = self.root.get_str("title").unwrap_or("");
+                let title = self.resolved_title().unwrap_or_default();
                 if title.is_empty() { fname } else { format!("{}  ({})", fname, title) }
             }
             _ => self.file_name(),
         }
+    }
+
+    fn resolved_title(&self) -> Option<String> {
+        // 1) explicit title field
+        if let Some(t) = self.root.get_str("title") {
+            if let Some(resolved) = resolve_lang_key(t, &self.lang) {
+                let s = clean_display_text(&resolved);
+                if !s.is_empty() { return Some(s); }
+            }
+            let s = clean_display_text(t);
+            if !s.is_empty() && !s.starts_with('{') { return Some(s); }
+        }
+        // 2) chapter id -> chapter.<id>.title
+        if let Some(id) = self.root.get_str("id") {
+            let key = format!("chapter.{}.title", id);
+            if let Some(v) = self.lang.get(&key) {
+                let s = clean_display_text(v);
+                if !s.is_empty() { return Some(s); }
+            }
+        }
+        // 3) filename stem -> chapter.<stem>.title (best effort)
+        let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if !stem.is_empty() {
+            let key = format!("chapter.{}.title", stem);
+            if let Some(v) = self.lang.get(&key) {
+                let s = clean_display_text(v);
+                if !s.is_empty() { return Some(s); }
+            }
+        }
+        None
     }
 
     pub fn quest_count(&self) -> usize {
@@ -86,12 +117,34 @@ pub struct QuestSummary {
 }
 
 pub fn summarize_quests(chapter: &SnbtValue) -> Vec<QuestSummary> {
+    summarize_quests_with_lang(chapter, &std::collections::HashMap::new())
+}
+
+pub fn summarize_quests_with_lang(chapter: &SnbtValue, lang: &std::collections::HashMap<String, String>) -> Vec<QuestSummary> {
     let mut out = Vec::new();
     let Some(quests) = chapter.get("quests").and_then(|v| v.as_list()) else { return out; };
     for (i, q) in quests.iter().enumerate() {
         let id = q.get_str("id").unwrap_or("").to_string();
-        let title = q.get_str("title").unwrap_or("(untitled)").to_string();
-        let subtitle = q.get_str("subtitle").unwrap_or("").to_string();
+        let raw_title = q.get_str("title").unwrap_or("").to_string();
+        let raw_sub = q.get_str("subtitle").unwrap_or("").to_string();
+
+        let title = resolve_quest_text(&raw_title, &id, "title", lang)
+            .or_else(|| {
+                // try common key forms
+                let k = format!("quest.{}.title", id);
+                lang.get(&k).map(|s| clean_display_text(s))
+            })
+            .unwrap_or_else(|| {
+                if raw_title.is_empty() || raw_title.starts_with('{') {
+                    if id.is_empty() { "(untitled)".to_string() } else { format!("Quest {}", &id[..id.len().min(8)]) }
+                } else {
+                    clean_display_text(&raw_title)
+                }
+            });
+
+        let subtitle = resolve_quest_text(&raw_sub, &id, "subtitle", lang)
+            .unwrap_or_else(|| clean_display_text(&raw_sub));
+
         let icon = quest_display_icon(q);
         let x = q.get_f64("x").unwrap_or(0.0);
         let y = q.get_f64("y").unwrap_or(0.0);
@@ -106,11 +159,79 @@ pub fn summarize_quests(chapter: &SnbtValue) -> Vec<QuestSummary> {
     out
 }
 
+fn resolve_quest_text(raw: &str, quest_id: &str, field: &str, lang: &std::collections::HashMap<String, String>) -> Option<String> {
+    let raw = raw.trim();
+    if !raw.is_empty() {
+        if let Some(v) = resolve_lang_key(raw, lang) {
+            let s = clean_display_text(&v);
+            if !s.is_empty() { return Some(s); }
+        }
+        if !raw.starts_with('{') {
+            return Some(clean_display_text(raw));
+        }
+    }
+    if !quest_id.is_empty() {
+        for key in [
+            format!("quest.{}.{}", quest_id, field),
+            format!("{}.{}", quest_id, field),
+        ] {
+            if let Some(v) = lang.get(&key) {
+                let s = clean_display_text(v);
+                if !s.is_empty() { return Some(s); }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_lang_key(s: &str, lang: &std::collections::HashMap<String, String>) -> Option<String> {
+    let t = s.trim();
+    let key = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')).unwrap_or(t);
+    if key.is_empty() { return None; }
+    lang.get(key).cloned().or_else(|| {
+        // also try without quotes noise
+        let key2 = key.trim_matches('"');
+        if key2 != key { lang.get(key2).cloned() } else { None }
+    })
+}
+
+fn clean_display_text(s: &str) -> String {
+    // Strip simple Minecraft formatting codes like &a, &l, &r etc.
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if let Some(&next) = chars.peek() {
+                // formatting code or color code
+                if "0123456789abcdefklmnorABCDEFKLMNOR".contains(next) {
+                    chars.next();
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
 pub fn quest_icon(v: &SnbtValue) -> String {
-    // icon can be a string ("minecraft:stone") or an object ({id:"...", Count:1})
+    // icon can be a string ("minecraft:stone") or an object ({id:"...", Count:1, components:{...}})
     match v.get("icon") {
         Some(SnbtValue::String(s)) => s.clone(),
-        Some(SnbtValue::Compound(_)) => v.get("icon").and_then(|i| i.get_str("id")).unwrap_or("").to_string(),
+        Some(icon_val @ SnbtValue::Compound(_)) => {
+            // FTBQuests custom icon component: {id:"ftbquests:custom_icon", components:{"ftbquests:icon":"ae2:block/controller_lights"}}
+            if let Some(comp) = icon_val.get("components").and_then(|c| c.as_compound()) {
+                for (k, vv) in comp {
+                    if k == "ftbquests:icon" || k == "icon" {
+                        if let Some(s) = vv.as_str() {
+                            let s = s.trim();
+                            if !s.is_empty() { return s.to_string(); }
+                        }
+                    }
+                }
+            }
+            icon_val.get_str("id").unwrap_or("").to_string()
+        }
         _ => String::new(),
     }
 }
@@ -119,9 +240,14 @@ pub fn quest_icon(v: &SnbtValue) -> String {
 pub fn quest_display_icon(v: &SnbtValue) -> String {
     let icon = quest_icon(v);
     if !icon.is_empty() {
-        return icon;
+        // skip unresolved placeholder ids
+        if icon == "ftbquests:missing_item" {
+            // fall through to task item
+        } else {
+            return icon;
+        }
     }
-    // fall back to first item/checkmark task item
+    // fall back to first item task
     if let Some(tasks) = v.get("tasks").and_then(|x| x.as_list()) {
         for t in tasks {
             if let Some(item) = t.get("item") {
@@ -130,6 +256,7 @@ pub fn quest_display_icon(v: &SnbtValue) -> String {
             }
         }
     }
+    if icon == "ftbquests:missing_item" { return String::new(); }
     String::new()
 }
 

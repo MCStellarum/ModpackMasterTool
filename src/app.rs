@@ -1056,7 +1056,7 @@ impl KubeQuestApp {
                                         self.quest_message.clear();
                                     }
                                     if let Some(qf) = self.quest_files.get(*i) {
-                                        let summaries = summarize_quests(&qf.root);
+                                        let summaries = crate::quests::model::summarize_quests_with_lang(&qf.root, &qf.lang);
                                         for q in summaries {
                                             let qname = if q.title.is_empty() { if q.id.is_empty() { format!("Quest #{}", q.index) } else { q.id.clone() } } else { q.title.clone() };
                                             let qsel = self.selected_quest_file == Some(*i) && self.selected_quest == Some(q.index);
@@ -1173,7 +1173,7 @@ impl KubeQuestApp {
                         ui.label("Filter quests:");
                         ui.text_edit_singleline(&mut self.quest_filter);
                     });
-                    let summaries = summarize_quests(&qf.root);
+                    let summaries = crate::quests::model::summarize_quests_with_lang(&qf.root, &qf.lang);
                     let filter = self.quest_filter.to_lowercase();
                     let mut clicked_quest: Option<usize> = None;
                     if self.show_quest_map {
@@ -2270,7 +2270,7 @@ impl KubeQuestApp {
             }
             if let Some(quests) = qf.root.get("quests").and_then(|v| v.as_list()) {
                 for q in quests {
-                    let icon = crate::quests::model::quest_icon(q);
+                    let icon = crate::quests::model::quest_display_icon(q);
                     if !icon.is_empty() { icons.push(icon); }
                 }
             }
@@ -2322,14 +2322,29 @@ fn resolve_item_icon_from_jars(mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<
     let (ns, name) = if let Some((ns, rest)) = base.split_once(':') { (ns, rest) } else { ("minecraft", base) };
     let name = name.trim();
     if ns.is_empty() || name.is_empty() { return None; }
-    let rels = [
-        format!("assets/{}/textures/item/{}.png", ns, name),
-        format!("assets/{}/textures/block/{}.png", ns, name),
-        format!("assets/{}/textures/items/{}.png", ns, name),
-        format!("assets/{}/textures/blocks/{}.png", ns, name),
-    ];
+
+    let mut rels: Vec<String> = Vec::new();
+    if name.contains('/') || name.ends_with(".png") {
+        // texture path icon (e.g. ae2:block/controller_lights or atm:textures/foo.png)
+        let p = name.trim_start_matches('/');
+        if p.ends_with(".png") {
+            rels.push(format!("assets/{}/{}", ns, p));
+        } else {
+            rels.push(format!("assets/{}/{}.png", ns, p));
+            rels.push(format!("assets/{}/textures/{}.png", ns, p));
+            rels.push(format!("assets/{}/textures/item/{}.png", ns, p));
+            rels.push(format!("assets/{}/textures/block/{}.png", ns, p));
+        }
+    } else {
+        rels.push(format!("assets/{}/textures/item/{}.png", ns, name));
+        rels.push(format!("assets/{}/textures/block/{}.png", ns, name));
+        rels.push(format!("assets/{}/textures/items/{}.png", ns, name));
+        rels.push(format!("assets/{}/textures/blocks/{}.png", ns, name));
+    }
+
     let cache_base = dirs_icon_cache_dir()?;
-    let out = cache_base.join(ns).join(format!("{}.png", name));
+    let safe_name = name.replace(['/', '\\', ':'], "_");
+    let out = cache_base.join(ns).join(format!("{}.png", safe_name));
     if out.exists() { return Some(out); }
 
     // Prefer jars whose mod_id matches namespace, then try all jars.
@@ -2392,20 +2407,28 @@ fn dirs_icon_cache_dir() -> Option<PathBuf> {
 
 fn resolve_asset_path(asset_roots: &[PathBuf], asset: &str) -> Option<PathBuf> {
     // FTB quest images use namespaced paths like "atm:textures/questpics/aether/aether_cloud1.png"
+    // Icons may use paths like "ae2:block/controller_lights" (no .png).
     let (namespace, rel) = if let Some((ns, rest)) = asset.split_once(':') {
         (ns, rest)
     } else {
         ("minecraft", asset)
     };
     let rel = rel.trim_start_matches('/');
+    let rel_png = if rel.ends_with(".png") { None } else { Some(format!("{}.png", rel)) };
     for root in asset_roots {
         // root may be .../kubejs/assets (contains namespace dirs) OR .../resourcepacks/MyPack/assets
         let direct = root.join(namespace).join(rel);
         if direct.exists() { return Some(direct); }
-        // if root itself is a resourcepack folder containing assets/, also try root/assets/ns/rel
+        if let Some(rp) = &rel_png {
+            let p = root.join(namespace).join(rp);
+            if p.exists() { return Some(p); }
+        }
         let nested = root.join("assets").join(namespace).join(rel);
         if nested.exists() { return Some(nested); }
-        // sometimes path already includes assets/...
+        if let Some(rp) = &rel_png {
+            let p = root.join("assets").join(namespace).join(rp);
+            if p.exists() { return Some(p); }
+        }
         let as_is = root.join(asset);
         if as_is.exists() { return Some(as_is); }
     }
