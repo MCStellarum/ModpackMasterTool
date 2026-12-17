@@ -2304,14 +2304,27 @@ impl KubeQuestApp {
         }
 
         let md = mods_dir.unwrap();
-        std::thread::spawn(move || {
-            for icon in pending {
+        let jar_mods = std::sync::Arc::new(jar_mods);
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(pending)));
+        let worker_count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let md = md.clone();
+            let jar_mods = jar_mods.clone();
+            let pending = pending.clone();
+            std::thread::spawn(move || loop {
+                let next = {
+                    let mut q = pending.lock().unwrap();
+                    q.pop_front()
+                };
+                let Some(icon) = next else { break; };
                 let resolved = resolve_item_icon_from_jars(&md, &jar_mods, &icon);
                 if tx.send((icon, resolved)).is_err() {
                     break;
                 }
-            }
-        });
+            });
+        }
     }
 }
 
