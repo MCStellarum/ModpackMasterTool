@@ -2381,6 +2381,50 @@ impl KubeQuestApp {
 }
 
 
+fn find_material_set_texture<R: std::io::Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>, ns: &str, name: &str) -> Option<String> {
+    // Handle common generated-material names like "<material>_ingot", "<material>_plate", etc.
+    let suffixes = [
+        "ingot_hot", "ingot_double", "ingot",
+        "plate_double", "plate_dense", "plate",
+        "dust_small", "dust_tiny", "dust",
+        "nugget", "gem", "gear", "rod", "foil", "ring", "screw", "bolt", "spring", "wire", "rotor", "lens",
+    ];
+    let mut picked: Option<&str> = None;
+    for s in suffixes {
+        if name == s || name.ends_with(&format!("_{}", s)) {
+            picked = Some(s);
+            break;
+        }
+    }
+    let suffix = picked?;
+
+    // Prefer a few common material set directories; then fall back to any match.
+    let preferred = [
+        format!("assets/{}/textures/item/material_sets/metallic/{}.png", ns, suffix),
+        format!("assets/{}/textures/item/material_sets/dull/{}.png", ns, suffix),
+        format!("assets/{}/textures/item/material_sets/shiny/{}.png", ns, suffix),
+        format!("assets/{}/textures/item/material_sets/bright/{}.png", ns, suffix),
+    ];
+    for rel in &preferred {
+        if archive.by_name(rel).is_ok() { return Some(rel.clone()); }
+    }
+
+    // Fallback: scan names (cheap enough when only used as last resort).
+    let needle = format!("/material_sets/");
+    let tail = format!("/{}.png", suffix);
+    for i in 0..archive.len() {
+        let Ok(file) = archive.by_index(i) else { continue; };
+        let name_in_zip = file.name().to_string();
+        if name_in_zip.starts_with(&format!("assets/{}/textures/item/", ns))
+            && name_in_zip.contains(&needle)
+            && name_in_zip.ends_with(&tail)
+        {
+            return Some(name_in_zip);
+        }
+    }
+    None
+}
+
 fn resolve_item_icon_from_jars(mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<String>)], item: &str) -> Option<PathBuf> {
     let s = item.trim();
     let base = s.split('{').next().unwrap_or(s).split('[').next().unwrap_or(s);
@@ -2431,6 +2475,19 @@ fn resolve_item_icon_from_jars(mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<
         let mut archive = match zip::ZipArchive::new(file) { Ok(a) => a, Err(_) => continue };
         for rel in &rels {
             if let Ok(mut zf) = archive.by_name(rel) {
+                if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
+                let mut buf = Vec::new();
+                use std::io::Read;
+                if zf.read_to_end(&mut buf).is_ok() && std::fs::write(&out, &buf).is_ok() {
+                    return Some(out);
+                }
+            }
+        }
+
+        // Best-effort fallback for generated material icons (e.g. GTCEu): look for
+        // material_sets/*/<suffix>.png when the item id ends with a known material shape.
+        if let Some(fallback_rel) = find_material_set_texture(&mut archive, ns, name) {
+            if let Ok(mut zf) = archive.by_name(&fallback_rel) {
                 if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
                 let mut buf = Vec::new();
                 use std::io::Read;
