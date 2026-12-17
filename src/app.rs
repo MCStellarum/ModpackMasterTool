@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
+use crate::instances::{self, AppState, InstanceLibrary, SavedInstance};
 use crate::kubejs::model::{KubeJsProject, ScriptKind};
 use crate::kubejs::scan::scan_kubejs;
 use crate::modpack::jar::{scan_mods_dir, JarModInfo};
@@ -9,7 +10,7 @@ use crate::modpack::modlist::{parse_modlist_html, ModEntry};
 use crate::modpack::index::ModIndex;
 use crate::modpack::Modpack;
 use crate::quests::loader::{load_quests_dir, save_quest_file};
-use crate::quests::model::{summarize_quests, QuestFile, QuestFileKind, QuestSummary};
+use crate::quests::model::{self, summarize_quests, QuestFile, QuestFileKind};
 use crate::util::snbt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,12 +28,23 @@ enum ThemeMode {
     Light,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuestEditMode {
+    Visual,
+    Code,
+}
+
 pub struct KubeQuestApp {
     tab: Tab,
     theme: ThemeMode,
     modpack_path_input: String,
     modpack: Option<Modpack>,
     status: String,
+
+    // Instances
+    instance_library: InstanceLibrary,
+    scanned_instances: Vec<SavedInstance>,
+    new_folder_input: String,
 
     // KubeJS
     kube_project: Option<KubeJsProject>,
@@ -52,6 +64,11 @@ pub struct KubeQuestApp {
     quest_editor_raw: String,
     quest_editor_dirty: bool,
     quest_message: String,
+    quest_edit_mode: QuestEditMode,
+    show_code_editor: bool,
+    show_quest_map: bool,
+    selected_task: Option<usize>,
+    selected_reward: Option<usize>,
 
     // Mods
     mod_entries: Vec<ModEntry>,
@@ -64,8 +81,29 @@ pub struct KubeQuestApp {
     selected_mod_id: Option<String>,
     item_filter: String,
     group_by_namespace: bool,
+
+    // Quest art assets
+    quest_asset_filter: String,
+    app_state: AppState,
+    icon_texture_cache: std::collections::HashMap<String, Option<PathBuf>>,
+    icon_jobs_queued: std::collections::HashSet<String>,
+    icon_rx: Option<std::sync::mpsc::Receiver<(String, Option<PathBuf>)>>,
+    icon_loading_total: usize,
+    icon_loading_done: usize,
+    is_loading_modpack: bool,
 }
 
+
+#[derive(Debug, Clone)]
+struct QuestMapImage {
+    path: String,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    rotation: f64,
+    order: i64,
+}
 impl KubeQuestApp {
     pub fn new(_cc: &eframe::CreationContext<'_>, modpack_path: Option<PathBuf>) -> Self {
         let mut app = Self {
@@ -77,6 +115,9 @@ impl KubeQuestApp {
                 .unwrap_or_default(),
             modpack: None,
             status: "Point at a modpack instance folder to begin.".to_string(),
+            instance_library: InstanceLibrary::load(),
+            scanned_instances: Vec::new(),
+            new_folder_input: String::new(),
             kube_project: None,
             selected_script: None,
             script_text: String::new(),
@@ -92,6 +133,11 @@ impl KubeQuestApp {
             quest_editor_raw: String::new(),
             quest_editor_dirty: false,
             quest_message: String::new(),
+            quest_edit_mode: QuestEditMode::Visual,
+            show_code_editor: false,
+            show_quest_map: true,
+            selected_task: None,
+            selected_reward: None,
             mod_entries: Vec::new(),
             jar_mods: Vec::new(),
             mod_filter: String::new(),
@@ -100,46 +146,179 @@ impl KubeQuestApp {
             selected_mod_id: None,
             item_filter: String::new(),
             group_by_namespace: true,
+            quest_asset_filter: String::new(),
+            app_state: AppState::load(),
+            icon_texture_cache: std::collections::HashMap::new(),
+            icon_jobs_queued: std::collections::HashSet::new(),
+            icon_rx: None,
+            icon_loading_total: 0,
+            icon_loading_done: 0,
+            is_loading_modpack: false,
         };
 
+        app.refresh_scanned_instances();
         if let Some(p) = modpack_path {
             let _ = app.load_modpack(&p);
+        } else if app.app_state.resume_last_project && !app.app_state.last_modpack_path.trim().is_empty() {
+            let p = PathBuf::from(app.app_state.last_modpack_path.trim());
+            if p.exists() {
+                app.modpack_path_input = app.app_state.last_modpack_path.clone();
+                let _ = app.load_modpack(&p);
+            }
         }
         app
     }
 
     fn load_modpack(&mut self, path: &Path) -> Result<()> {
-        let mp = Modpack::discover(path).context("discover modpack")?;
-        self.status = format!("Loaded modpack: {}", mp.name());
+        self.is_loading_modpack = true;
+        self.status = format!("Loading modpack: {} ...", path.display());
+        let res = (|| -> Result<()> {
+            let mp = Modpack::discover(path).context("discover modpack")?;
+            self.status = format!("Loaded modpack: {}", mp.name());
 
-        // kubejs
-        self.kube_project = mp.kubejs.as_ref().map(|p| scan_kubejs(p).unwrap_or_else(|_| KubeJsProject { root: p.clone(), scripts: vec![] }));
-        self.selected_script = None;
-        self.script_text.clear();
-        self.script_dirty = false;
+            // kubejs
+            self.kube_project = mp.kubejs.as_ref().map(|p| scan_kubejs(p).unwrap_or_else(|_| KubeJsProject { root: p.clone(), scripts: vec![] }));
+            self.selected_script = None;
+            self.script_text.clear();
+            self.script_dirty = false;
 
-        // quests
-        self.quest_files = mp.ftbquests.as_ref()
-            .map(|p| load_quests_dir(p).unwrap_or_default())
-            .unwrap_or_default();
-        self.selected_quest_file = None;
-        self.selected_quest = None;
-        self.quest_editor_raw.clear();
-        self.quest_editor_dirty = false;
+            // quests
+            self.quest_files = mp.ftbquests.as_ref()
+                .map(|p| load_quests_dir(p).unwrap_or_default())
+                .unwrap_or_default();
+            // default to first chapter
+            self.selected_quest_file = self.quest_files.iter().position(|f| f.kind == QuestFileKind::Chapter).or(if self.quest_files.is_empty(){None}else{Some(0)});
+            self.selected_quest = None;
+            self.selected_task = None;
+            self.selected_reward = None;
+            self.quest_editor_raw.clear();
+            self.quest_editor_dirty = false;
+            self.reload_selected_quest_editor();
 
-        // mods
-        self.mod_entries = mp.modlist_html.as_ref()
-            .and_then(|p| parse_modlist_html(p).ok())
-            .unwrap_or_default();
-        self.jar_mods = mp.mods_dir.as_ref()
-            .and_then(|p| scan_mods_dir(p).ok())
-            .unwrap_or_default();
-        self.mod_index = ModIndex::build(&self.mod_entries, &self.jar_mods, mp.kubejs.as_deref());
-        self.selected_mod_id = None;
-        self.item_filter.clear();
+            // mods
+            self.mod_entries = mp.modlist_html.as_ref()
+                .and_then(|p| parse_modlist_html(p).ok())
+                .unwrap_or_default();
+            self.jar_mods = mp.mods_dir.as_ref()
+                .and_then(|p| scan_mods_dir(p).ok())
+                .unwrap_or_default();
+            self.mod_index = ModIndex::build(&self.mod_entries, &self.jar_mods, mp.kubejs.as_deref());
+            self.selected_mod_id = None;
+            self.item_filter.clear();
+            self.icon_texture_cache.clear();
+            self.icon_jobs_queued.clear();
+            self.icon_loading_total = 0;
+            self.icon_loading_done = 0;
 
-        self.modpack = Some(mp);
-        Ok(())
+            self.modpack = Some(mp.clone());
+            self.app_state.last_modpack_path = self.modpack_path_input.trim().trim_matches('"').to_string();
+            if self.app_state.last_modpack_path.is_empty() {
+                self.app_state.last_modpack_path = mp.root.display().to_string();
+            }
+            let _ = self.app_state.save();
+            self.kickoff_icon_preload();
+            Ok(())
+        })();
+        self.is_loading_modpack = false;
+        res
+    }
+
+    fn persist_instance_library(&mut self) {
+        if let Err(e) = self.instance_library.save() {
+            self.status = format!("Failed to save instance library: {e:#}");
+        }
+    }
+
+    fn refresh_scanned_instances(&mut self) {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        let folders = self.instance_library.folders.clone();
+        for folder in folders {
+            for inst in instances::scan_folder(&folder) {
+                let key = inst.path.trim().to_string();
+                if seen.insert(key.clone()) {
+                    out.push(inst);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.path.cmp(&b.path)));
+        self.scanned_instances = out;
+    }
+
+    fn open_instance_path(&mut self, path: &str) {
+        let p = PathBuf::from(path.trim());
+        self.modpack_path_input = path.trim().to_string();
+        match self.load_modpack(&p) {
+            Ok(_) => {}
+            Err(e) => self.status = format!("Failed to load: {e:#}"),
+        }
+    }
+
+    fn save_current_as_instance(&mut self) {
+        let raw = self.modpack_path_input.trim().trim_matches('"').to_string();
+        if raw.is_empty() {
+            self.status = "Enter or load an instance path first.".into();
+            return;
+        }
+        let p = PathBuf::from(&raw);
+        if !p.exists() {
+            self.status = format!("Path does not exist: {}", raw);
+            return;
+        }
+        let name = if let Some(mp) = &self.modpack {
+            if mp.root == p || mp.minecraft == p {
+                mp.name()
+            } else {
+                instances::instance_name(&p)
+            }
+        } else {
+            instances::instance_name(&p)
+        };
+        let added = self.instance_library.add_saved(name.clone(), raw.clone());
+        self.persist_instance_library();
+        self.status = if added {
+            format!("Saved instance: {}", name)
+        } else {
+            format!("Updated saved instance: {}", name)
+        };
+    }
+
+    fn pick_and_add_folder(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            let path = folder.display().to_string();
+            let added = self.instance_library.add_folder(path.clone());
+            self.refresh_scanned_instances();
+            self.persist_instance_library();
+            let count = instances::scan_folder(&path).len();
+            self.status = if added {
+                format!("Added folder ({} instance(s) found): {}", count, path)
+            } else {
+                format!("Folder already saved ({} instance(s) found): {}", count, path)
+            };
+        }
+    }
+
+    fn add_folder_from_input(&mut self) {
+        let raw = self.new_folder_input.trim().trim_matches('"').to_string();
+        if raw.is_empty() {
+            self.status = "Enter a folder path first.".into();
+            return;
+        }
+        let p = PathBuf::from(&raw);
+        if !p.is_dir() {
+            self.status = format!("Not a folder: {}", raw);
+            return;
+        }
+        let added = self.instance_library.add_folder(raw.clone());
+        self.refresh_scanned_instances();
+        self.persist_instance_library();
+        let count = instances::scan_folder(&raw).len();
+        self.new_folder_input.clear();
+        self.status = if added {
+            format!("Added folder ({} instance(s) found): {}", count, raw)
+        } else {
+            format!("Folder already saved ({} instance(s) found): {}", count, raw)
+        };
     }
 
     fn pick_modpack_folder(&mut self) {
@@ -214,54 +393,80 @@ impl KubeQuestApp {
     fn reload_selected_quest_editor(&mut self) {
         let Some(qf_idx) = self.selected_quest_file else { self.quest_editor_raw.clear(); return; };
         let Some(qf) = self.quest_files.get(qf_idx) else { self.quest_editor_raw.clear(); return; };
-        if qf.kind == QuestFileKind::Chapter {
+        let value: Option<&snbt::SnbtValue> = if qf.kind == QuestFileKind::Chapter {
             if let Some(qidx) = self.selected_quest {
-                if let Some(q) = qf.root.get("quests").and_then(|v| v.as_list()).and_then(|l| l.get(qidx)) {
-                    self.quest_editor_raw = snbt::to_pretty_snbt(q);
-                    self.quest_editor_dirty = false;
-                    return;
-                }
+                qf.root.get("quests").and_then(|v| v.as_list()).and_then(|l| l.get(qidx))
+            } else {
+                Some(&qf.root)
+            }
+        } else {
+            Some(&qf.root)
+        };
+        let Some(v) = value else { self.quest_editor_raw.clear(); return; };
+        self.quest_editor_raw = self.serialize_for_editor(qf.format, v);
+        self.quest_editor_dirty = false;
+    }
+
+    fn serialize_for_editor(&self, format: crate::quests::model::FileFormat, v: &snbt::SnbtValue) -> String {
+        match format {
+            crate::quests::model::FileFormat::Snbt => snbt::to_pretty_snbt(v),
+            crate::quests::model::FileFormat::Json | crate::quests::model::FileFormat::Json5 => {
+                let json = crate::quests::loader::snbt_to_json(v);
+                let mut s = serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".to_string());
+                s.push('\n');
+                s
             }
         }
-        // fallback: whole file
-        self.quest_editor_raw = snbt::to_pretty_snbt(&qf.root);
-        self.quest_editor_dirty = false;
+    }
+
+    fn parse_editor_value(&self, format: crate::quests::model::FileFormat, text: &str) -> Result<snbt::SnbtValue> {
+        match format {
+            crate::quests::model::FileFormat::Snbt => snbt::parse(text),
+            crate::quests::model::FileFormat::Json => {
+                let v: serde_json::Value = serde_json::from_str(text).context("parse JSON")?;
+                Ok(crate::quests::loader::json_to_snbt(v))
+            }
+            crate::quests::model::FileFormat::Json5 => {
+                let v: serde_json::Value = json5::from_str(text).map_err(|e| anyhow::anyhow!("parse JSON5: {e}"))?;
+                Ok(crate::quests::loader::json_to_snbt(v))
+            }
+        }
     }
 
     fn apply_quest_editor(&mut self) {
         let Some(qf_idx) = self.selected_quest_file else { return; };
+        let (format, kind) = {
+            let Some(qf) = self.quest_files.get(qf_idx) else { return; };
+            (qf.format, qf.kind.clone())
+        };
+        let parsed = match self.parse_editor_value(format, &self.quest_editor_raw) {
+            Ok(v) => v,
+            Err(e) => { self.quest_message = format!("Parse error: {e:#}"); return; }
+        };
         let Some(qf) = self.quest_files.get_mut(qf_idx) else { return; };
-        match snbt::parse(&self.quest_editor_raw) {
-            Ok(val) => {
-                if qf.kind == QuestFileKind::Chapter {
-                    if let Some(qidx) = self.selected_quest {
-                        if let Some(quests) = qf.root.get("quests").cloned() {
-                            if let snbt::SnbtValue::List(mut list) = quests {
-                                if qidx < list.len() {
-                                    list[qidx] = val;
-                                    qf.root.set("quests", snbt::SnbtValue::List(list));
-                                    self.quest_editor_dirty = true;
-                                    self.quest_message = "Applied edit to quest (not saved to disk yet).".into();
-                                    return;
-                                }
-                            }
+        if kind == QuestFileKind::Chapter {
+            if let Some(qidx) = self.selected_quest {
+                if let Some(quests) = qf.root.get("quests").cloned() {
+                    if let snbt::SnbtValue::List(mut list) = quests {
+                        if qidx < list.len() {
+                            list[qidx] = parsed;
+                            qf.root.set("quests", snbt::SnbtValue::List(list));
+                            self.quest_editor_dirty = true;
+                            self.quest_message = "Applied edit to quest (not saved to disk yet).".into();
+                            return;
                         }
-                        self.quest_message = "Could not locate quest in chapter.".into();
-                    } else {
-                        // whole file
-                        qf.root = val;
-                        self.quest_editor_dirty = true;
-                        self.quest_message = "Applied edit to file (not saved to disk yet).".into();
                     }
-                } else {
-                    qf.root = val;
-                    self.quest_editor_dirty = true;
-                    self.quest_message = "Applied edit to file (not saved to disk yet).".into();
                 }
+                self.quest_message = "Could not locate quest in chapter.".into();
+            } else {
+                qf.root = parsed;
+                self.quest_editor_dirty = true;
+                self.quest_message = "Applied edit to file (not saved to disk yet).".into();
             }
-            Err(e) => {
-                self.quest_message = format!("SNBT parse error: {e:#}");
-            }
+        } else {
+            qf.root = parsed;
+            self.quest_editor_dirty = true;
+            self.quest_message = "Applied edit to file (not saved to disk yet).".into();
         }
     }
 
@@ -298,25 +503,30 @@ impl KubeQuestApp {
         let Some(qf) = self.quest_files.get_mut(qf_idx) else { return; };
         if qf.kind != QuestFileKind::Chapter { self.quest_message = "Not a chapter.".into(); return; }
         let Some(snbt::SnbtValue::List(mut quests)) = qf.root.get("quests").cloned() else { self.quest_message = "No quests.".into(); return; };
-        // Simple grid layout preserving order
+        // Simple grid layout preserving order, centered around (0,0)
         let cols = 8usize;
         let spacing = 2.0f64;
+        let total = quests.len();
+        let rows = ((total as f64) / (cols as f64)).ceil().max(1.0);
+        let x_off = ((cols as f64) - 1.0) / 2.0;
+        let y_off = (rows - 1.0) / 2.0;
         for (i, q) in quests.iter_mut().enumerate() {
             let row = (i / cols) as f64;
             let col = (i % cols) as f64;
-            q.set("x", snbt::SnbtValue::Double(col * spacing));
-            q.set("y", snbt::SnbtValue::Double(row * spacing));
+            q.set("x", snbt::SnbtValue::Double((col - x_off) * spacing));
+            q.set("y", snbt::SnbtValue::Double((row - y_off) * spacing));
         }
         qf.root.set("quests", snbt::SnbtValue::List(quests));
         self.quest_editor_dirty = true;
         self.reload_selected_quest_editor();
-        self.quest_message = "Auto-laid out quests in a grid (not saved yet).".into();
+        self.quest_message = "Auto-laid out quests in a centered grid (0,0 center, not saved yet).".into();
     }
 }
 
 impl eframe::App for KubeQuestApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
+        self.poll_icon_results(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(egui::RichText::new("KubeQuest").strong());
@@ -340,6 +550,15 @@ impl eframe::App for KubeQuestApp {
                 if ui.button("Browse...").clicked() {
                     self.pick_modpack_folder();
                 }
+                if ui.button("Save").clicked() {
+                    self.save_current_as_instance();
+                }
+                ui.separator();
+                let mut resume = self.app_state.resume_last_project;
+                if ui.checkbox(&mut resume, "Resume last project on launch").changed() {
+                    self.app_state.resume_last_project = resume;
+                    let _ = self.app_state.save();
+                }
                 ui.separator();
                 let theme_label = match self.theme { ThemeMode::Dark => "Theme: Dark", ThemeMode::Light => "Theme: Light" };
                 if ui.button(theme_label).clicked() {
@@ -349,8 +568,17 @@ impl eframe::App for KubeQuestApp {
         });
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(&self.status);
+                if self.is_loading_modpack {
+                    ui.add(egui::Spinner::new());
+                    ui.label(egui::RichText::new("Loading...").small());
+                }
+                if self.icon_loading_total > 0 && self.icon_loading_done < self.icon_loading_total {
+                    let done = self.icon_loading_done;
+                    let total = self.icon_loading_total;
+                    ui.add(egui::ProgressBar::new(done as f32 / total as f32).text(format!("Icons {}/{}", done, total)).desired_width(180.0));
+                }
             });
         });
 
@@ -445,11 +673,196 @@ impl KubeQuestApp {
                     for p in &mp.probe_dirs { ui.monospace(p.display().to_string()); }
                 }
             });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
         } else {
             ui.label("No modpack loaded.");
-            ui.label("Use the path box above. Example:");
-            ui.monospace(r"C:\Users\Owner\AppData\Roaming\PrismLauncher\instances\Testing Modpack For Quest-KUBE Tool");
+            ui.label("Use the path box above, or pick a saved instance below.");
+            ui.add_space(8.0);
         }
+
+        ui.heading("Instances");
+        ui.label("Save a single instance, or bind a folder that contains many instances (Prism/launcher instances folder). Both work.");
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Save current path as instance").clicked() {
+                self.save_current_as_instance();
+            }
+            if ui.button("Browse + add instance folder").clicked() {
+                self.pick_and_add_folder();
+            }
+            if ui.button("Rescan folders").clicked() {
+                self.refresh_scanned_instances();
+                self.status = format!("Scanned {} folder(s), found {} instance(s).", self.instance_library.folders.len(), self.scanned_instances.len());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Folder path:");
+            ui.add(egui::TextEdit::singleline(&mut self.new_folder_input).desired_width(420.0).hint_text("Folder that contains instance folders"));
+            if ui.button("Add folder").clicked() {
+                self.add_folder_from_input();
+            }
+        });
+
+        ui.collapsing("Default launcher locations (CurseForge / Prism / MultiMC / Modrinth)", |ui| {
+            ui.small("Detected common defaults for this OS. Add one, or add all detected folders that exist.");
+            let defaults = instances::default_instance_folders();
+            let mut add_one: Option<String> = None;
+            let mut add_all = false;
+            ui.horizontal(|ui| {
+                if ui.button("Add all detected").clicked() {
+                    add_all = true;
+                }
+            });
+            ui.add_space(4.0);
+            for d in &defaults {
+                let already = self.instance_library.folders.iter().any(|f| f == &d.path);
+                ui.horizontal_wrapped(|ui| {
+                    let status = if d.exists { "found" } else { "not found" };
+                    let label = format!("[{}] {}  —  {}", d.launcher, status, d.path);
+                    if already {
+                        ui.add_enabled(false, egui::Button::new("Added"));
+                    } else if ui.button("Add").clicked() {
+                        add_one = Some(d.path.clone());
+                    }
+                    if d.exists {
+                        ui.label(label);
+                    } else {
+                        ui.label(egui::RichText::new(label).weak());
+                    }
+                });
+            }
+            if add_all {
+                let mut added = 0usize;
+                let mut found = 0usize;
+                for d in defaults.iter().filter(|d| d.exists) {
+                    found += 1;
+                    if self.instance_library.add_folder(d.path.clone()) {
+                        added += 1;
+                    }
+                }
+                self.refresh_scanned_instances();
+                self.persist_instance_library();
+                self.status = format!("Added {} default folder(s) ({} detected).", added, found);
+            } else if let Some(path) = add_one {
+                let existed = instances::scan_folder(&path).len();
+                let added = self.instance_library.add_folder(path.clone());
+                self.refresh_scanned_instances();
+                self.persist_instance_library();
+                self.status = if added {
+                    format!("Added folder ({} instance(s) found): {}", existed, path)
+                } else {
+                    format!("Folder already saved ({} instance(s) found): {}", existed, path)
+                };
+            }
+        });
+
+        ui.label(egui::RichText::new(format!("Library file: {}", instances::config_location_label())).weak().small());
+        ui.label(egui::RichText::new(format!("State file: {}", instances::state_location_label())).weak().small());
+        ui.add_space(8.0);
+
+        ui.columns(2, |cols| {
+            cols[0].group(|ui| {
+                ui.label(egui::RichText::new("Saved instances").strong());
+                ui.small("Pinned instances for one-click open.");
+                ui.separator();
+                if self.instance_library.saved.is_empty() {
+                    ui.label(egui::RichText::new("No saved instances yet.").weak());
+                } else {
+                    let mut open_path: Option<String> = None;
+                    let mut remove_path: Option<String> = None;
+                    egui::ScrollArea::vertical().id_salt("saved_instances").max_height(260.0).show(ui, |ui| {
+                        for inst in &self.instance_library.saved {
+                            ui.horizontal(|ui| {
+                                let label = format!("{}  —  {}", inst.name, inst.path);
+                                if ui.button("Open").clicked() {
+                                    open_path = Some(inst.path.clone());
+                                }
+                                if ui.small_button("Remove").clicked() {
+                                    remove_path = Some(inst.path.clone());
+                                }
+                                ui.label(label);
+                            });
+                        }
+                    });
+                    if let Some(p) = open_path {
+                        self.open_instance_path(&p);
+                    }
+                    if let Some(p) = remove_path {
+                        self.instance_library.remove_saved(&p);
+                        self.persist_instance_library();
+                        self.status = "Removed saved instance.".into();
+                    }
+                }
+            });
+
+            cols[1].group(|ui| {
+                ui.label(egui::RichText::new("Instance folders").strong());
+                ui.small("Folders scanned for instances (bind a whole launcher folder).");
+                ui.separator();
+                if self.instance_library.folders.is_empty() {
+                    ui.label(egui::RichText::new("No folders bound yet.").weak());
+                } else {
+                    let mut remove_folder: Option<String> = None;
+                    egui::ScrollArea::vertical().id_salt("instance_folders").max_height(260.0).show(ui, |ui| {
+                        for folder in &self.instance_library.folders.clone() {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Remove").clicked() {
+                                    remove_folder = Some(folder.clone());
+                                }
+                                ui.label(folder);
+                            });
+                        }
+                    });
+                    if let Some(f) = remove_folder {
+                        self.instance_library.remove_folder(&f);
+                        self.refresh_scanned_instances();
+                        self.persist_instance_library();
+                        self.status = "Removed folder.".into();
+                    }
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Instances found in bound folders").strong());
+            ui.small("Click Open to load. Click Pin to also save it as a named instance.");
+            ui.separator();
+            if self.scanned_instances.is_empty() {
+                ui.label(egui::RichText::new("No instances found. Add a folder that contains instance subfolders.").weak());
+            } else {
+                let mut open_path: Option<String> = None;
+                let mut pin_inst: Option<SavedInstance> = None;
+                egui::ScrollArea::vertical().id_salt("scanned_instances").max_height(260.0).show(ui, |ui| {
+                    for inst in &self.scanned_instances {
+                        ui.horizontal(|ui| {
+                            if ui.button("Open").clicked() {
+                                open_path = Some(inst.path.clone());
+                            }
+                            if ui.small_button("Pin").clicked() {
+                                pin_inst = Some(inst.clone());
+                            }
+                            ui.label(format!("{}  —  {}", inst.name, inst.path));
+                        });
+                    }
+                });
+                if let Some(p) = open_path {
+                    self.open_instance_path(&p);
+                }
+                if let Some(inst) = pin_inst {
+                    let added = self.instance_library.add_saved(inst.name.clone(), inst.path.clone());
+                    self.persist_instance_library();
+                    self.status = if added {
+                        format!("Pinned instance: {}", inst.name)
+                    } else {
+                        format!("Instance already saved: {}", inst.name)
+                    };
+                }
+            }
+        });
     }
 
     fn ui_kubejs(&mut self, ui: &mut egui::Ui) {
@@ -602,52 +1015,105 @@ impl KubeQuestApp {
             ui.heading("FTBQuests Workspace");
             let chapters = self.quest_files.iter().filter(|f| f.kind == QuestFileKind::Chapter).count();
             ui.label(format!("{} files / {} chapters", self.quest_files.len(), chapters));
+            ui.separator();
+            ui.label("Mode:");
+            ui.selectable_value(&mut self.quest_edit_mode, QuestEditMode::Visual, "Visual (no-code)");
+            ui.selectable_value(&mut self.quest_edit_mode, QuestEditMode::Code, "Code (raw)");
+            let code_label = if self.show_code_editor { "Hide code panel" } else { "Show code panel" };
+            if ui.button(code_label).clicked() { self.show_code_editor = !self.show_code_editor; }
+            ui.checkbox(&mut self.show_quest_map, "Show map");
         });
         ui.separator();
 
         if self.quest_files.is_empty() {
-            ui.label("No FTBQuests data found. Load a modpack with config/ftbquests/quests.");
+            ui.label("No FTBQuests data found. Load a modpack with config/ftbquests/quests (or defaultconfigs/ftbquests/quests).");
             return;
         }
 
-        // Clone lightweight metadata for listing to avoid borrow conflicts.
-        let file_list: Vec<(usize, String, QuestFileKind, usize)> = self.quest_files.iter().enumerate()
-            .map(|(i, f)| (i, f.display_title(), f.kind.clone(), f.quest_count()))
-            .collect();
+        let file_list: Vec<(usize, String, QuestFileKind, usize, crate::quests::model::FileFormat)> = self.quest_files.iter().enumerate()
+            .map(|(i, f)| (i, f.display_title(), f.kind.clone(), f.quest_count(), f.format)).collect();
 
-        egui::SidePanel::left("quests_files").resizable(true).default_width(280.0).show_inside(ui, |ui| {
-            ui.label("Quest files");
+        egui::SidePanel::left("quests_files").resizable(true).default_width(320.0).show_inside(ui, |ui| {
+            ui.label("Chapters / pages");
+            ui.small("Select a chapter to view its map. Quests are grouped under their chapter.");
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
-                for (i, title, kind, qcount) in &file_list {
-                    let label = match kind {
-                        QuestFileKind::Chapter => format!("📘 {} ({} quests)", title, qcount),
-                        QuestFileKind::Data => format!("⚙ {}", title),
-                        QuestFileKind::ChapterGroups => format!("🗂 {}", title),
-                        QuestFileKind::RewardTable => format!("🎁 {}", title),
-                        QuestFileKind::Lang => format!("🌐 {}", title),
-                        QuestFileKind::Other => format!("📄 {}", title),
-                    };
-                    let selected = self.selected_quest_file == Some(*i);
-                    if ui.selectable_label(selected, label).clicked() {
-                        self.selected_quest_file = Some(*i);
-                        self.selected_quest = None;
-                        self.reload_selected_quest_editor();
-                        self.quest_message.clear();
+                for (i, title, kind, qcount, fmt) in &file_list {
+                    match kind {
+                        QuestFileKind::Chapter => {
+                            let selected_file = self.selected_quest_file == Some(*i);
+                            let header = format!("📘 {} ({} quests)", title, qcount);
+                            let collapsing = egui::CollapsingHeader::new(header)
+                                .default_open(selected_file)
+                                .id_salt(("chapter_hdr", *i))
+                                .show(ui, |ui| {
+                                    if ui.selectable_label(selected_file && self.selected_quest.is_none(), "Open chapter map").clicked() {
+                                        self.selected_quest_file = Some(*i);
+                                        self.selected_quest = None;
+                                        self.selected_task = None;
+                                        self.selected_reward = None;
+                                        self.reload_selected_quest_editor();
+                                        self.quest_message.clear();
+                                    }
+                                    if let Some(qf) = self.quest_files.get(*i) {
+                                        let summaries = summarize_quests(&qf.root);
+                                        for q in summaries {
+                                            let qname = if q.title.is_empty() { if q.id.is_empty() { format!("Quest #{}", q.index) } else { q.id.clone() } } else { q.title.clone() };
+                                            let qsel = self.selected_quest_file == Some(*i) && self.selected_quest == Some(q.index);
+                                            let icon_prefix = if q.icon.is_empty() { "  • ".to_string() } else { "  ◆ ".to_string() };
+                                            if ui.selectable_label(qsel, format!("{}{}", icon_prefix, qname)).clicked() {
+                                                self.selected_quest_file = Some(*i);
+                                                self.selected_quest = Some(q.index);
+                                                self.selected_task = None;
+                                                self.selected_reward = None;
+                                                self.reload_selected_quest_editor();
+                                                self.quest_message.clear();
+                                            }
+                                        }
+                                    }
+                                });
+                            if collapsing.header_response.clicked() && !selected_file {
+                                // selecting chapter header also opens it
+                                self.selected_quest_file = Some(*i);
+                                self.selected_quest = None;
+                                self.selected_task = None;
+                                self.selected_reward = None;
+                                self.reload_selected_quest_editor();
+                                self.quest_message.clear();
+                            }
+                        }
+                        _ => {
+                            let label = match kind {
+                                QuestFileKind::Data => format!("⚙ {} [{}]", title, fmt.label()),
+                                QuestFileKind::ChapterGroups => format!("🗂 {} [{}]", title, fmt.label()),
+                                QuestFileKind::RewardTable => format!("🎁 {} [{}]", title, fmt.label()),
+                                QuestFileKind::Lang => format!("🌐 {} [{}]", title, fmt.label()),
+                                QuestFileKind::Other => format!("📄 {} [{}]", title, fmt.label()),
+                                QuestFileKind::Chapter => unreachable!(),
+                            };
+                            let selected = self.selected_quest_file == Some(*i);
+                            if ui.selectable_label(selected, label).clicked() {
+                                self.selected_quest_file = Some(*i);
+                                self.selected_quest = None;
+                                self.selected_task = None;
+                                self.selected_reward = None;
+                                self.reload_selected_quest_editor();
+                                self.quest_message.clear();
+                            }
+                        }
                     }
                 }
             });
         });
 
-        egui::SidePanel::right("quest_detail").resizable(true).default_width(420.0).show_inside(ui, |ui| {
+        egui::SidePanel::right("quest_detail").resizable(true).default_width(470.0).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Editor");
-                if self.quest_editor_dirty { ui.colored_label(egui::Color32::YELLOW, "unsaved"); }
-                if ui.button("Apply to memory").clicked() { self.apply_quest_editor(); }
-                if ui.button("Save file to disk").clicked() { self.save_current_quest_file(); }
+                ui.label(egui::RichText::new("Editor").strong());
+                if self.quest_editor_dirty { ui.colored_label(egui::Color32::YELLOW, "unsaved changes"); }
             });
-            ui.horizontal(|ui| {
-                if ui.button("Reload editor").clicked() { self.reload_selected_quest_editor(); }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Save file to disk").clicked() { self.save_current_quest_file(); }
+                if ui.button("Reload editor").clicked() { self.reload_selected_quest_editor(); self.quest_message = "Reloaded editor from in-memory file state.".into(); }
                 if ui.button("Add new quest").clicked() { self.add_new_quest(); }
                 if ui.button("Auto-layout grid").clicked() { self.auto_layout_selected_chapter(); }
             });
@@ -655,18 +1121,36 @@ impl KubeQuestApp {
                 ui.colored_label(egui::Color32::LIGHT_BLUE, &self.quest_message);
             }
             ui.separator();
-            ui.label("SNBT (edit the selected quest or the whole file):");
-            egui::ScrollArea::both().auto_shrink([false,false]).id_salt("quest_editor_scroll").show(ui, |ui| {
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut self.quest_editor_raw)
-                        .font(egui::TextStyle::Monospace)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(35)
-                        .lock_focus(true)
-                );
-                if resp.changed() { /* raw edits are applied via button to avoid partial parse spam */ }
-            });
+
+            if self.quest_edit_mode == QuestEditMode::Visual {
+                self.ui_quest_visual_editor(ui);
+            } else {
+                ui.label("Code mode. Raw data is hidden by default; use the top button to show it.");
+            }
+
+            if self.show_code_editor {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Raw code (SNBT/JSON)").strong());
+                    if ui.button("Apply raw to memory").clicked() { self.apply_quest_editor(); }
+                });
+                ui.small("Advanced: raw quest/file data. Apply to memory, then Save file to disk.");
+                egui::ScrollArea::both().auto_shrink([false,false]).id_salt("quest_editor_scroll").show(ui, |ui| {
+                    let _resp = ui.add(
+                        egui::TextEdit::multiline(&mut self.quest_editor_raw)
+                            .font(egui::TextStyle::Monospace)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(24)
+                            .lock_focus(true)
+                    );
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            self.ui_quest_assets_panel(ui);
         });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
@@ -678,7 +1162,8 @@ impl KubeQuestApp {
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(qf.display_title()).strong());
-                ui.label(format!("({})", qf.path.display()));
+                ui.label(format!("[{}]", qf.format.label()));
+                ui.small(format!("{}", qf.path.display()));
             });
             ui.separator();
 
@@ -690,36 +1175,724 @@ impl KubeQuestApp {
                     });
                     let summaries = summarize_quests(&qf.root);
                     let filter = self.quest_filter.to_lowercase();
+                    let mut clicked_quest: Option<usize> = None;
+                    if self.show_quest_map {
+                        let mut map_images: Vec<QuestMapImage> = Vec::new();
+                        if let Some(list) = qf.root.get("images").and_then(|v| v.as_list()) {
+                            for img in list {
+                                let path = img.get_str("image").unwrap_or("").to_string();
+                                if path.is_empty() { continue; }
+                                map_images.push(QuestMapImage {
+                                    path: path.clone(),
+                                    x: img.get_f64("x").unwrap_or(0.0),
+                                    y: img.get_f64("y").unwrap_or(0.0),
+                                    w: img.get_f64("width").unwrap_or(1.0),
+                                    h: img.get_f64("height").unwrap_or(1.0),
+                                    rotation: img.get_f64("rotation").unwrap_or(0.0),
+                                    order: img.get_i64("order").unwrap_or(0),
+                                });
+                            }
+                        }
+                        map_images.sort_by_key(|m| m.order);
+                        let asset_roots = self.modpack.as_ref().map(|m| m.asset_roots.clone()).unwrap_or_default();
+                        ui.group(|ui| {
+                            ui.label(egui::RichText::new("Quest map (x/y, 0,0 is center)").strong());
+                            ui.small("Drag to pan. Scroll to zoom. Click a node to select. Chapter art images are rendered in this view.");
+                            clicked_quest = self.quest_map_ui(ui, &summaries, &map_images, &asset_roots);
+                        });
+                        ui.add_space(6.0);
+                    }
                     egui::ScrollArea::vertical().auto_shrink([false,false]).id_salt("quest_list").show(ui, |ui| {
                         egui::Grid::new("quest_grid").striped(true).min_col_width(40.0).show(ui, |ui| {
-                            ui.strong("#"); ui.strong("ID"); ui.strong("Title"); ui.strong("Icon"); ui.strong("Pos"); ui.strong("Deps"); ui.end_row();
+                            ui.strong("#"); ui.strong("ID"); ui.strong("Title"); ui.strong("Icon"); ui.strong("Pos"); ui.strong("Deps"); ui.strong("Tasks"); ui.strong("Rewards"); ui.end_row();
                             for q in &summaries {
-                                let hay = format!("{} {} {}", q.id, q.title, q.icon).to_lowercase();
+                                let hay = format!("{} {} {} {}", q.id, q.title, q.subtitle, q.icon).to_lowercase();
                                 if !filter.is_empty() && !hay.contains(&filter) { continue; }
                                 let selected = self.selected_quest == Some(q.index);
                                 if ui.selectable_label(selected, q.index.to_string()).clicked() {
-                                    self.selected_quest = Some(q.index);
-                                    self.reload_selected_quest_editor();
+                                    clicked_quest = Some(q.index);
                                 }
                                 ui.monospace(&q.id);
-                                ui.label(&q.title);
+                                ui.label(if q.title.is_empty() { "(untitled)" } else { &q.title });
                                 ui.label(if q.icon.is_empty() { "-" } else { &q.icon });
-                                ui.label(format!("{:.1},{:.1}", q.x, q.y));
-                                ui.label(if q.dependencies.is_empty() { "-".into() } else { q.dependencies.join(", ") });
+                                ui.label(format!("{:.1}, {:.1}", q.x, q.y));
+                                ui.label(if q.dependencies.is_empty() { "-".into() } else { format!("{}", q.dependencies.len()) });
+                                ui.label(q.task_count.to_string());
+                                ui.label(q.reward_count.to_string());
                                 ui.end_row();
                             }
                         });
                     });
+                    if let Some(idx) = clicked_quest {
+                        self.selected_quest = Some(idx);
+                        self.selected_task = None;
+                        self.selected_reward = None;
+                        self.reload_selected_quest_editor();
+                    }
                 }
                 _ => {
-                    ui.label("Non-chapter file. The raw SNBT/JSON is shown in the editor on the right.");
-                    ui.label("Use 'Apply to memory' then 'Save file to disk' after edits.");
-                    if let Some(title) = qf.root.get_str("title") {
-                        ui.label(format!("title: {}", title));
-                    }
+                    ui.label("Non-chapter file. Use Visual mode for basic fields or the Code panel for full raw editing.");
+                    ui.label("After edits: Save file to disk.");
+                    if let Some(title) = qf.root.get_str("title") { ui.label(format!("title: {}", title)); }
+                    if let Some(icon) = qf.root.get_str("icon") { ui.label(format!("icon: {}", icon)); }
                 }
             }
         });
+    }
+
+
+    fn selected_quest_mut(&mut self) -> Option<&mut snbt::SnbtValue> {
+        let qf_idx = self.selected_quest_file?;
+        let qidx = self.selected_quest?;
+        let qf = self.quest_files.get_mut(qf_idx)?;
+        let quests = qf.root.get("quests")?.as_list()?;
+        if qidx >= quests.len() { return None; }
+        let quests = qf.root.get_mut("quests")?;
+        let list = quests.as_list_mut()?;
+        list.get_mut(qidx)
+    }
+
+    fn selected_quest_ref(&self) -> Option<&snbt::SnbtValue> {
+        let qf_idx = self.selected_quest_file?;
+        let qidx = self.selected_quest?;
+        let qf = self.quest_files.get(qf_idx)?;
+        qf.root.get("quests")?.as_list()?.get(qidx)
+    }
+
+    fn ui_quest_visual_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(qf_idx) = self.selected_quest_file else {
+            ui.label("Select a quest file.");
+            return;
+        };
+        let Some(kind) = self.quest_files.get(qf_idx).map(|f| f.kind.clone()) else { return; };
+
+        if kind != QuestFileKind::Chapter {
+            let Some(qf) = self.quest_files.get_mut(qf_idx) else { return; };
+            ui.label("Visual fields (file-level). Unknown fields are preserved.");
+            ui.add_space(4.0);
+            let mut changed = false;
+            let mut title = qf.root.get_str("title").unwrap_or("").to_string();
+            let mut icon = qf.root.get_str("icon").unwrap_or("").to_string();
+            egui::Grid::new("file_fields").num_columns(2).spacing([8.0,6.0]).show(ui, |ui| {
+                ui.label("Title"); if ui.text_edit_singleline(&mut title).changed() { changed = true; } ui.end_row();
+                ui.label("Icon"); if ui.text_edit_singleline(&mut icon).changed() { changed = true; } ui.end_row();
+            });
+            if changed {
+                if title.is_empty() { qf.root.remove("title"); } else { qf.root.set("title", snbt::SnbtValue::String(title)); }
+                if icon.is_empty() { qf.root.remove("icon"); } else { qf.root.set("icon", snbt::SnbtValue::String(icon)); }
+                self.quest_editor_dirty = true;
+                self.quest_message = "Edited file fields (not saved to disk yet).".into();
+                self.reload_selected_quest_editor();
+                self.quest_editor_dirty = true;
+            }
+            ui.add_space(8.0);
+            ui.small("Use the raw code panel toggle for full structure.");
+            return;
+        }
+
+        let Some(qidx) = self.selected_quest else {
+            ui.label("Select a quest from the list/map to edit it.");
+            ui.small("Tip: click a node on the map or a row in the list.");
+            return;
+        };
+
+        let Some(q) = self.selected_quest_ref().cloned() else {
+            ui.label("Selected quest not found.");
+            return;
+        };
+
+        ui.label(egui::RichText::new(format!("Quest #{}  ({})", qidx, q.get_str("id").unwrap_or("?"))).strong());
+        ui.small("Edits apply to memory. Save file to disk when ready.");
+        ui.add_space(6.0);
+
+        let mut title = q.get_str("title").unwrap_or("").to_string();
+        let mut subtitle = q.get_str("subtitle").unwrap_or("").to_string();
+        let mut icon = model::quest_icon(&q);
+        let mut x = q.get_f64("x").unwrap_or(0.0);
+        let mut y = q.get_f64("y").unwrap_or(0.0);
+        let mut shape = q.get_str("shape").unwrap_or("").to_string();
+        let mut size = q.get_f64("size").unwrap_or(1.0);
+        let mut desc = q.get("description").and_then(|v| v.as_list())
+            .map(|l| l.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<_>>().join("\n"))
+            .or_else(|| q.get_str("description").map(|s| s.to_string()))
+            .unwrap_or_default();
+        let mut deps = q.get("dependencies").and_then(|v| v.as_list())
+            .map(|l| l.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+
+        let mut changed = false;
+        egui::Grid::new("quest_fields").num_columns(2).spacing([8.0,6.0]).show(ui, |ui| {
+            ui.label("Title"); if ui.text_edit_singleline(&mut title).changed() { changed = true; } ui.end_row();
+            ui.label("Subtitle"); if ui.text_edit_singleline(&mut subtitle).changed() { changed = true; } ui.end_row();
+            ui.label("Icon (item id)"); if ui.text_edit_singleline(&mut icon).changed() { changed = true; } ui.end_row();
+            ui.label("X (0 = center)"); if ui.add(egui::DragValue::new(&mut x).speed(0.1)).changed() { changed = true; } ui.end_row();
+            ui.label("Y (0 = center)"); if ui.add(egui::DragValue::new(&mut y).speed(0.1)).changed() { changed = true; } ui.end_row();
+            ui.label("Shape"); if ui.text_edit_singleline(&mut shape).changed() { changed = true; } ui.end_row();
+            ui.label("Size"); if ui.add(egui::DragValue::new(&mut size).speed(0.1).range(0.1..=10.0)).changed() { changed = true; } ui.end_row();
+        });
+        ui.add_space(4.0);
+        ui.label("Description (one line per entry):");
+        if ui.add(egui::TextEdit::multiline(&mut desc).desired_rows(3).desired_width(f32::INFINITY)).changed() { changed = true; }
+        ui.label("Dependencies (one quest ID per line):");
+        if ui.add(egui::TextEdit::multiline(&mut deps).desired_rows(2).desired_width(f32::INFINITY)).changed() { changed = true; }
+
+        if changed {
+            if let Some(quest) = self.selected_quest_mut() {
+                set_or_remove_str(quest, "title", &title);
+                set_or_remove_str(quest, "subtitle", &subtitle);
+                let existing_icon_obj = matches!(quest.get("icon"), Some(snbt::SnbtValue::Compound(_)));
+                if icon.trim().is_empty() {
+                    quest.remove("icon");
+                } else if existing_icon_obj {
+                    if let Some(snbt::SnbtValue::Compound(entries)) = quest.get_mut("icon") {
+                        if let Some(e) = entries.iter_mut().find(|(k,_)| k=="id" || k=="item") { e.1 = snbt::SnbtValue::String(icon.clone()); }
+                        else { entries.push(("id".into(), snbt::SnbtValue::String(icon.clone()))); }
+                    }
+                } else {
+                    quest.set("icon", snbt::SnbtValue::String(icon.clone()));
+                }
+                quest.set("x", snbt::SnbtValue::Double(x));
+                quest.set("y", snbt::SnbtValue::Double(y));
+                set_or_remove_str(quest, "shape", &shape);
+                if (size - 1.0).abs() < 0.0001 { quest.remove("size"); } else { quest.set("size", snbt::SnbtValue::Double(size)); }
+
+                let desc_lines: Vec<snbt::SnbtValue> = desc.lines().map(|l| snbt::SnbtValue::String(l.to_string())).collect();
+                if desc_lines.is_empty() { quest.remove("description"); } else { quest.set("description", snbt::SnbtValue::List(desc_lines)); }
+
+                let dep_list: Vec<snbt::SnbtValue> = deps.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).map(|l| snbt::SnbtValue::String(l.to_string())).collect();
+                if dep_list.is_empty() { quest.remove("dependencies"); } else { quest.set("dependencies", snbt::SnbtValue::List(dep_list)); }
+            }
+            self.quest_editor_dirty = true;
+            self.quest_message = "Edited quest (not saved to disk yet).".into();
+            self.reload_selected_quest_editor();
+            self.quest_editor_dirty = true;
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Tasks").strong());
+        self.ui_quest_tasks_editor(ui);
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Rewards").strong());
+        self.ui_quest_rewards_editor(ui);
+    }
+
+    fn ui_quest_tasks_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(q) = self.selected_quest_ref().cloned() else { return; };
+        let tasks = q.get("tasks").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.small(format!("{} task(s)", tasks.len()));
+            if ui.button("+ Item").clicked() { self.add_task("item"); }
+            if ui.button("+ Checkmark").clicked() { self.add_task("checkmark"); }
+            if ui.button("+ Kill").clicked() { self.add_task("kill"); }
+            if ui.button("+ Advancement").clicked() { self.add_task("advancement"); }
+        });
+        for (i, t) in tasks.iter().enumerate() {
+            let selected = self.selected_task == Some(i);
+            let label = format!("#{} {}", i, model::task_summary(t));
+            if ui.selectable_label(selected, label).clicked() { self.selected_task = Some(i); }
+        }
+        let Some(tidx) = self.selected_task else { ui.small("Select a task to edit."); return; };
+        if tidx >= tasks.len() { self.selected_task = None; return; }
+        let task = tasks[tidx].clone();
+        ui.add_space(4.0);
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Task #{}", tidx)).strong());
+                if ui.button("Delete task").clicked() { self.delete_task(tidx); return; }
+            });
+            let mut task_type = task.get_str("type").unwrap_or("item").to_string();
+            let mut changed = false;
+            egui::Grid::new("task_type_grid").num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                ui.label("Type");
+                egui::ComboBox::from_id_salt("task_type").selected_text(&task_type).show_ui(ui, |ui| {
+                    for opt in ["item","checkmark","kill","advancement","xp","dimension","observation","location"] {
+                        if ui.selectable_value(&mut task_type, opt.to_string(), opt).clicked() { changed = true; }
+                    }
+                });
+                ui.end_row();
+            });
+            let mut item_id = task.get("item").map(model::item_display_id).unwrap_or_default();
+            let mut count = task.get_i64("count").unwrap_or(1);
+            let mut entity = task.get_str("entity").unwrap_or("").to_string();
+            let mut value = task.get_i64("value").unwrap_or(1);
+            let mut advancement = task.get_str("advancement").unwrap_or("").to_string();
+            let mut dimension = task.get_str("dimension").unwrap_or("").to_string();
+            egui::Grid::new("task_fields2").num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                match task_type.as_str() {
+                    "item" => {
+                        ui.label("Item ID"); if ui.text_edit_singleline(&mut item_id).changed() { changed = true; } ui.end_row();
+                        ui.label("Count"); if ui.add(egui::DragValue::new(&mut count).range(1..=999999)).changed() { changed = true; } ui.end_row();
+                    }
+                    "kill" => {
+                        ui.label("Entity"); if ui.text_edit_singleline(&mut entity).changed() { changed = true; } ui.end_row();
+                        ui.label("Value"); if ui.add(egui::DragValue::new(&mut value).range(1..=999999)).changed() { changed = true; } ui.end_row();
+                    }
+                    "advancement" => { ui.label("Advancement"); if ui.text_edit_singleline(&mut advancement).changed() { changed = true; } ui.end_row(); }
+                    "xp" => { ui.label("XP value"); if ui.add(egui::DragValue::new(&mut value).range(0..=9999999)).changed() { changed = true; } ui.end_row(); }
+                    "dimension" => { ui.label("Dimension"); if ui.text_edit_singleline(&mut dimension).changed() { changed = true; } ui.end_row(); }
+                    _ => { ui.label("Fields"); ui.small("Use raw code panel for this task type."); ui.end_row(); }
+                }
+            });
+            if changed {
+                if let Some(qm) = self.selected_quest_mut() {
+                    if let Some(snbt::SnbtValue::List(list)) = qm.get_mut("tasks") {
+                        if let Some(taskm) = list.get_mut(tidx) {
+                            taskm.set("type", snbt::SnbtValue::String(task_type.clone()));
+                            match task_type.as_str() {
+                                "item" => {
+                                    let had_obj = matches!(taskm.get("item"), Some(snbt::SnbtValue::Compound(_)));
+                                    if had_obj {
+                                        if let Some(snbt::SnbtValue::Compound(entries)) = taskm.get_mut("item") {
+                                            if let Some(e) = entries.iter_mut().find(|(k,_)| k=="id" || k=="item") { e.1 = snbt::SnbtValue::String(item_id.clone()); }
+                                            else { entries.push(("id".into(), snbt::SnbtValue::String(item_id.clone()))); }
+                                        }
+                                    } else {
+                                        taskm.set("item", snbt::SnbtValue::String(item_id.clone()));
+                                    }
+                                    if count <= 1 { taskm.remove("count"); } else { taskm.set("count", snbt::SnbtValue::Long(count)); }
+                                }
+                                "kill" => { taskm.set("entity", snbt::SnbtValue::String(entity)); taskm.set("value", snbt::SnbtValue::Long(value)); }
+                                "advancement" => { taskm.set("advancement", snbt::SnbtValue::String(advancement)); }
+                                "xp" => { taskm.set("value", snbt::SnbtValue::Long(value)); }
+                                "dimension" => { taskm.set("dimension", snbt::SnbtValue::String(dimension)); }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                self.quest_editor_dirty = true;
+                self.quest_message = "Edited task (not saved to disk yet).".into();
+                self.reload_selected_quest_editor();
+                self.quest_editor_dirty = true;
+            }
+            ui.small("For complex task fields (NBT matchers, etc.) use the raw code panel.");
+        });
+    }
+
+    fn ui_quest_rewards_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(q) = self.selected_quest_ref().cloned() else { return; };
+        let rewards = q.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.small(format!("{} reward(s)", rewards.len()));
+            if ui.button("+ Item").clicked() { self.add_reward("item"); }
+            if ui.button("+ XP").clicked() { self.add_reward("xp"); }
+            if ui.button("+ Command").clicked() { self.add_reward("command"); }
+            if ui.button("+ Loot").clicked() { self.add_reward("loot"); }
+        });
+        for (i, r) in rewards.iter().enumerate() {
+            let selected = self.selected_reward == Some(i);
+            let label = format!("#{} {}", i, model::reward_summary(r));
+            if ui.selectable_label(selected, label).clicked() { self.selected_reward = Some(i); }
+        }
+        let Some(ridx) = self.selected_reward else { ui.small("Select a reward to edit."); return; };
+        if ridx >= rewards.len() { self.selected_reward = None; return; }
+        let reward = rewards[ridx].clone();
+        ui.add_space(4.0);
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Reward #{}", ridx)).strong());
+                if ui.button("Delete reward").clicked() { self.delete_reward(ridx); return; }
+            });
+            let mut rtype = reward.get_str("type").unwrap_or("item").to_string();
+            let mut changed = false;
+            egui::Grid::new("reward_type").num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                ui.label("Type");
+                egui::ComboBox::from_id_salt("reward_type").selected_text(&rtype).show_ui(ui, |ui| {
+                    for opt in ["item","xp","xp_levels","command","loot","random","choice"] {
+                        if ui.selectable_value(&mut rtype, opt.to_string(), opt).clicked() { changed = true; }
+                    }
+                });
+                ui.end_row();
+            });
+            let mut item_id = reward.get("item").map(model::item_display_id).unwrap_or_default();
+            let mut count = reward.get_i64("count").unwrap_or(1);
+            let mut xp = reward.get_i64("xp").or_else(|| reward.get_i64("xp_levels")).unwrap_or(0);
+            let mut command = reward.get_str("command").unwrap_or("").to_string();
+            let mut table = reward.get_str("table_id").or_else(|| reward.get_str("loot_table")).unwrap_or("").to_string();
+            egui::Grid::new("reward_fields").num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                match rtype.as_str() {
+                    "item" => {
+                        ui.label("Item ID"); if ui.text_edit_singleline(&mut item_id).changed() { changed = true; } ui.end_row();
+                        ui.label("Count"); if ui.add(egui::DragValue::new(&mut count).range(1..=999999)).changed() { changed = true; } ui.end_row();
+                    }
+                    "xp" | "xp_levels" => { ui.label("Amount"); if ui.add(egui::DragValue::new(&mut xp).range(0..=9999999)).changed() { changed = true; } ui.end_row(); }
+                    "command" => { ui.label("Command"); if ui.add(egui::TextEdit::multiline(&mut command).desired_rows(2).desired_width(f32::INFINITY)).changed() { changed = true; } ui.end_row(); }
+                    "loot" | "random" | "choice" => { ui.label("Table ID"); if ui.text_edit_singleline(&mut table).changed() { changed = true; } ui.end_row(); }
+                    _ => { ui.label("Fields"); ui.small("Use raw code panel for this reward type."); ui.end_row(); }
+                }
+            });
+            if changed {
+                if let Some(qm) = self.selected_quest_mut() {
+                    if let Some(snbt::SnbtValue::List(list)) = qm.get_mut("rewards") {
+                        if let Some(rm) = list.get_mut(ridx) {
+                            rm.set("type", snbt::SnbtValue::String(rtype.clone()));
+                            match rtype.as_str() {
+                                "item" => {
+                                    let had_obj = matches!(rm.get("item"), Some(snbt::SnbtValue::Compound(_)));
+                                    if had_obj {
+                                        if let Some(snbt::SnbtValue::Compound(entries)) = rm.get_mut("item") {
+                                            if let Some(e) = entries.iter_mut().find(|(k,_)| k=="id" || k=="item") { e.1 = snbt::SnbtValue::String(item_id.clone()); }
+                                            else { entries.push(("id".into(), snbt::SnbtValue::String(item_id.clone()))); }
+                                            if let Some(e) = entries.iter_mut().find(|(k,_)| k=="count" || k=="Count") { e.1 = snbt::SnbtValue::Long(count); }
+                                        }
+                                    } else {
+                                        rm.set("item", snbt::SnbtValue::String(item_id.clone()));
+                                    }
+                                    if count <= 1 { rm.remove("count"); } else { rm.set("count", snbt::SnbtValue::Long(count)); }
+                                }
+                                "xp" => { rm.set("xp", snbt::SnbtValue::Long(xp)); rm.remove("xp_levels"); }
+                                "xp_levels" => { rm.set("xp_levels", snbt::SnbtValue::Long(xp)); rm.remove("xp"); }
+                                "command" => { rm.set("command", snbt::SnbtValue::String(command)); }
+                                "loot" | "random" | "choice" => { rm.set("table_id", snbt::SnbtValue::String(table)); }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                self.quest_editor_dirty = true;
+                self.quest_message = "Edited reward (not saved to disk yet).".into();
+                self.reload_selected_quest_editor();
+                self.quest_editor_dirty = true;
+            }
+            ui.small("For complex reward fields (NBT/components) use the raw code panel.");
+        });
+    }
+
+    fn add_task(&mut self, task_type: &str) {
+        let id = make_hex_id();
+        let task = match task_type {
+            "checkmark" => snbt::SnbtValue::Compound(vec![
+                ("id".into(), snbt::SnbtValue::String(make_hex_id())),
+                ("type".into(), snbt::SnbtValue::String("checkmark".into())),
+            ]),
+            "kill" => snbt::SnbtValue::Compound(vec![
+                ("id".into(), snbt::SnbtValue::String(id)),
+                ("type".into(), snbt::SnbtValue::String("kill".into())),
+                ("entity".into(), snbt::SnbtValue::String("minecraft:zombie".into())),
+                ("value".into(), snbt::SnbtValue::Long(1)),
+            ]),
+            "advancement" => snbt::SnbtValue::Compound(vec![
+                ("id".into(), snbt::SnbtValue::String(id)),
+                ("type".into(), snbt::SnbtValue::String("advancement".into())),
+                ("advancement".into(), snbt::SnbtValue::String("minecraft:story/root".into())),
+                ("criterion".into(), snbt::SnbtValue::String("".into())),
+            ]),
+            _ => snbt::SnbtValue::Compound(vec![
+                ("id".into(), snbt::SnbtValue::String(id)),
+                ("type".into(), snbt::SnbtValue::String("item".into())),
+                ("item".into(), snbt::SnbtValue::String("minecraft:stone".into())),
+            ]),
+        };
+        if let Some(q) = self.selected_quest_mut() {
+            let mut list = q.get("tasks").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+            list.push(task);
+            q.set("tasks", snbt::SnbtValue::List(list.clone()));
+            self.selected_task = Some(list.len().saturating_sub(1));
+        }
+        self.quest_editor_dirty = true;
+        self.quest_message = "Added task (not saved to disk yet).".into();
+        self.reload_selected_quest_editor();
+        self.quest_editor_dirty = true;
+    }
+
+    fn delete_task(&mut self, idx: usize) {
+        if let Some(q) = self.selected_quest_mut() {
+            let mut list = q.get("tasks").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+            if idx < list.len() { list.remove(idx); }
+            q.set("tasks", snbt::SnbtValue::List(list));
+        }
+        self.selected_task = None;
+        self.quest_editor_dirty = true;
+        self.quest_message = "Deleted task (not saved to disk yet).".into();
+        self.reload_selected_quest_editor();
+        self.quest_editor_dirty = true;
+    }
+
+    fn add_reward(&mut self, reward_type: &str) {
+        let id = make_hex_id();
+        let reward = match reward_type {
+            "xp" => snbt::SnbtValue::Compound(vec![
+                ("id".into(), snbt::SnbtValue::String(id)),
+                ("type".into(), snbt::SnbtValue::String("xp".into())),
+                ("xp".into(), snbt::SnbtValue::Long(10)),
+            ]),
+            "command" => snbt::SnbtValue::Compound(vec![
+                ("id".into(), snbt::SnbtValue::String(id)),
+                ("type".into(), snbt::SnbtValue::String("command".into())),
+                ("command".into(), snbt::SnbtValue::String("".into())),
+            ]),
+            "loot" | "random" | "choice" => snbt::SnbtValue::Compound(vec![
+                ("id".into(), snbt::SnbtValue::String(id)),
+                ("type".into(), snbt::SnbtValue::String(reward_type.into())),
+                ("table_id".into(), snbt::SnbtValue::String("".into())),
+            ]),
+            _ => snbt::SnbtValue::Compound(vec![
+                ("id".into(), snbt::SnbtValue::String(id)),
+                ("type".into(), snbt::SnbtValue::String("item".into())),
+                ("item".into(), snbt::SnbtValue::String("minecraft:stone".into())),
+            ]),
+        };
+        if let Some(q) = self.selected_quest_mut() {
+            let mut list = q.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+            list.push(reward);
+            q.set("rewards", snbt::SnbtValue::List(list.clone()));
+            self.selected_reward = Some(list.len().saturating_sub(1));
+        }
+        self.quest_editor_dirty = true;
+        self.quest_message = "Added reward (not saved to disk yet).".into();
+        self.reload_selected_quest_editor();
+        self.quest_editor_dirty = true;
+    }
+
+    fn delete_reward(&mut self, idx: usize) {
+        if let Some(q) = self.selected_quest_mut() {
+            let mut list = q.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+            if idx < list.len() { list.remove(idx); }
+            q.set("rewards", snbt::SnbtValue::List(list));
+        }
+        self.selected_reward = None;
+        self.quest_editor_dirty = true;
+        self.quest_message = "Deleted reward (not saved to disk yet).".into();
+        self.reload_selected_quest_editor();
+        self.quest_editor_dirty = true;
+    }
+
+
+    fn ui_quest_assets_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Quest assets (icons + art)").strong());
+        ui.small("Shows chapter image art (images[]) and icon references used by quests/chapter. Click a path to copy it.");
+        ui.horizontal(|ui| {
+            ui.label("Filter:");
+            ui.text_edit_singleline(&mut self.quest_asset_filter);
+        });
+
+        let Some(qf_idx) = self.selected_quest_file else { ui.small("No file selected."); return; };
+        let Some(qf) = self.quest_files.get(qf_idx).cloned() else { return; };
+
+        let mut images: Vec<(String, String)> = Vec::new(); // (label, path)
+        let mut icons: Vec<String> = Vec::new();
+
+        // chapter-level icon
+        if let Some(icon) = qf.root.get("icon") {
+            let id = model::item_display_id(icon);
+            if !id.is_empty() { icons.push(id); }
+        }
+
+        // chapter images[] (quest art)
+        if let Some(list) = qf.root.get("images").and_then(|v| v.as_list()) {
+            for (i, img) in list.iter().enumerate() {
+                let path = img.get_str("image").unwrap_or("").to_string();
+                if path.is_empty() { continue; }
+                let w = img.get_f64("width").unwrap_or(0.0);
+                let h = img.get_f64("height").unwrap_or(0.0);
+                let x = img.get_f64("x").unwrap_or(0.0);
+                let y = img.get_f64("y").unwrap_or(0.0);
+                let label = format!("#{} {} ({:.1}x{:.1} @ {:.1},{:.1})", i, path, w, h, x, y);
+                images.push((label, path));
+            }
+        }
+
+        // quest icons
+        if let Some(quests) = qf.root.get("quests").and_then(|v| v.as_list()) {
+            for q in quests {
+                let icon = model::quest_icon(q);
+                if !icon.is_empty() { icons.push(icon); }
+                // also tasks/rewards may reference items that are useful as icon refs? keep to icons/images only.
+            }
+        }
+        icons.sort();
+        icons.dedup();
+
+        let filter = self.quest_asset_filter.to_lowercase();
+        let asset_roots = self.modpack.as_ref().map(|m| m.asset_roots.clone()).unwrap_or_default();
+
+        egui::CollapsingHeader::new(format!("Chapter images / art ({})", images.len())).default_open(true).show(ui, |ui| {
+            if images.is_empty() {
+                ui.small("No chapter images[] on this file.");
+            } else {
+                egui::ScrollArea::vertical().id_salt("quest_images_assets").max_height(240.0).show(ui, |ui| {
+                    for (label, path) in &images {
+                        if !filter.is_empty() && !label.to_lowercase().contains(&filter) { continue; }
+                        ui.group(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("Copy path").clicked() {
+                                    ui.ctx().copy_text(path.clone());
+                                    self.status = format!("Copied asset path: {}", path);
+                                }
+                                ui.monospace(path);
+                            });
+                            if let Some(resolved) = resolve_asset_path(&asset_roots, path) {
+                                ui.small(format!("File: {}", resolved.display()));
+                                // show preview if image
+                                let uri = format!("file://{}", resolved.display());
+                                let img = egui::Image::new(uri).max_size(egui::vec2(320.0, 180.0));
+                                ui.add(img);
+                            } else {
+                                ui.small(egui::RichText::new("File not found in known asset roots (kubejs/assets, kubegroovy/assets, config/ftbquests/assets, resourcepacks).").weak());
+                            }
+                            ui.small(label);
+                        });
+                    }
+                });
+            }
+        });
+
+        egui::CollapsingHeader::new(format!("Icon references ({})", icons.len())).default_open(false).show(ui, |ui| {
+            if icons.is_empty() {
+                ui.small("No icon references found.");
+            } else {
+                egui::ScrollArea::vertical().id_salt("quest_icon_refs").max_height(180.0).show(ui, |ui| {
+                    for icon in &icons {
+                        if !filter.is_empty() && !icon.to_lowercase().contains(&filter) { continue; }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Copy").clicked() { ui.ctx().copy_text(icon.clone()); }
+                            ui.monospace(icon);
+                        });
+                    }
+                });
+            }
+            ui.small("Note: item icons usually come from mod assets/jars; chapter art images are the file-backed assets shown above.");
+        });
+
+        if !asset_roots.is_empty() {
+            ui.small(format!("Asset roots: {}", asset_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" | ")));
+        }
+    }
+
+    fn quest_map_ui(&mut self, ui: &mut egui::Ui, quests: &[crate::quests::model::QuestSummary], map_images: &[QuestMapImage], asset_roots: &[PathBuf]) -> Option<usize> {
+        let desired = egui::vec2(ui.available_width().max(300.0), 320.0);
+        let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 24, 30));
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_gray(70)), egui::StrokeKind::Inside);
+
+        let id = ui.id().with("quest_map_state");
+        #[derive(Clone, Copy)]
+        struct MapState { pan: egui::Vec2, zoom: f32 }
+        impl Default for MapState { fn default() -> Self { Self { pan: egui::Vec2::ZERO, zoom: 28.0 } } }
+        let mut state = ui.ctx().data_mut(|d| d.get_temp::<MapState>(id)).unwrap_or_default();
+
+        if resp.dragged() { state.pan += resp.drag_delta(); }
+        if resp.hovered() {
+            let scroll = ui.ctx().input(|i| i.raw_scroll_delta.y);
+            if scroll != 0.0 {
+                let factor = (1.0 + scroll * 0.002).clamp(0.8, 1.25);
+                state.zoom = (state.zoom * factor).clamp(8.0, 120.0);
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(id, state));
+
+        let center = rect.center() + state.pan;
+        let to_screen = |x: f64, y: f64| -> egui::Pos2 {
+            egui::pos2(center.x + (x as f32) * state.zoom, center.y + (y as f32) * state.zoom)
+        };
+
+        // grid/axes around 0,0
+        let grid_color = egui::Color32::from_gray(45);
+        let axis_color = egui::Color32::from_rgb(110, 140, 110);
+        let step = 1.0f64;
+        let min_x = ((rect.min.x - center.x) / state.zoom) as f64 - 1.0;
+        let max_x = ((rect.max.x - center.x) / state.zoom) as f64 + 1.0;
+        let min_y = ((rect.min.y - center.y) / state.zoom) as f64 - 1.0;
+        let max_y = ((rect.max.y - center.y) / state.zoom) as f64 + 1.0;
+        let mut gx = (min_x / step).floor() * step;
+        while gx <= max_x {
+            let p = to_screen(gx, 0.0).x;
+            let color = if gx.abs() < 0.001 { axis_color } else { grid_color };
+            painter.line_segment([egui::pos2(p, rect.min.y), egui::pos2(p, rect.max.y)], egui::Stroke::new(1.0, color));
+            gx += step;
+        }
+        let mut gy = (min_y / step).floor() * step;
+        while gy <= max_y {
+            let p = to_screen(0.0, gy).y;
+            let color = if gy.abs() < 0.001 { axis_color } else { grid_color };
+            painter.line_segment([egui::pos2(rect.min.x, p), egui::pos2(rect.max.x, p)], egui::Stroke::new(1.0, color));
+            gy += step;
+        }
+        painter.text(to_screen(0.0, 0.0) + egui::vec2(4.0, 4.0), egui::Align2::LEFT_TOP, "0,0", egui::FontId::proportional(10.0), egui::Color32::from_gray(160));
+
+        // chapter art images (FTBQuests images[]). Coordinates/sizes are in quest-space units (1.0 = 1 grid).
+        for img in map_images {
+            let Some(resolved) = resolve_asset_path(asset_roots, &img.path) else { continue; };
+            let center = to_screen(img.x, img.y);
+            let size = egui::vec2((img.w as f32) * state.zoom, (img.h as f32) * state.zoom);
+            if size.x.abs() < 1.0 || size.y.abs() < 1.0 { continue; }
+            let img_rect = egui::Rect::from_center_size(center, size);
+            if !img_rect.intersects(rect) { continue; }
+            // Only draw unrotated images for now; rotated images are listed in the assets panel.
+            if img.rotation.abs() < 0.001 {
+                let uri = format!("file://{}", resolved.display());
+                egui::Image::new(uri).paint_at(ui, img_rect);
+            } else {
+                // fallback marker
+                painter.rect_stroke(img_rect, 2.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(140, 120, 90)), egui::StrokeKind::Inside);
+                painter.text(img_rect.min + egui::vec2(4.0,4.0), egui::Align2::LEFT_TOP, format!("rotated image: {}", img.path), egui::FontId::proportional(10.0), egui::Color32::from_gray(200));
+            }
+        }
+
+        // nodes (drawn over art)
+        let mut clicked: Option<usize> = None;
+        let pointer = resp.interact_pointer_pos();
+        for q in quests {
+        let pos = to_screen(q.x, q.y);
+        if !rect.expand(10.0).contains(pos) { continue; }
+        let selected = self.selected_quest == Some(q.index);
+        let stroke = if selected { egui::Color32::WHITE } else { egui::Color32::from_gray(170) };
+        let node_rect = egui::Rect::from_center_size(pos, egui::vec2(24.0, 24.0));
+        let mut drew_icon = false;
+        if !q.icon.is_empty() {
+            if let Some(icon_path) = resolve_item_icon_path_cached(&mut self.icon_texture_cache, asset_roots, &q.icon) {
+                let uri = format!("file://{}", icon_path.display());
+                egui::Image::new(uri)
+                    .fit_to_exact_size(node_rect.shrink(2.0).size())
+                    .paint_at(ui, node_rect.shrink(2.0));
+                painter.rect_stroke(node_rect, 2.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+                drew_icon = true;
+            } else {
+                // show short icon text hint when texture not found
+                let short = q.icon.split(':').nth(1).unwrap_or(q.icon.as_str());
+                let short = short.split('{').next().unwrap_or(short);
+                let short = if short.len() > 4 { &short[..4] } else { short };
+                painter.rect_filled(node_rect, 3.0, egui::Color32::from_rgb(70, 75, 95));
+                painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+                painter.text(node_rect.center(), egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(9.0), egui::Color32::from_gray(220));
+                drew_icon = true;
+            }
+        }
+            if !drew_icon {
+                let fill = if selected { egui::Color32::from_rgb(90, 180, 130) } else { egui::Color32::from_rgb(80, 90, 110) };
+                painter.rect_filled(node_rect, 3.0, fill);
+                painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+            }
+            if let Some(pp) = pointer {
+                if resp.clicked() && node_rect.expand(2.0).contains(pp) {
+                    clicked = Some(q.index);
+                }
+            }
+            if selected {
+                let name = if q.title.is_empty() { q.id.as_str() } else { q.title.as_str() };
+                painter.text(pos + egui::vec2(14.0, -12.0), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(11.0), egui::Color32::from_gray(230));
+            }
+        }
+
+
+        // dependency lines
+        let mut by_id: std::collections::HashMap<&str, (f64,f64)> = std::collections::HashMap::new();
+        for q in quests { if !q.id.is_empty() { by_id.insert(q.id.as_str(), (q.x, q.y)); } }
+        for q in quests {
+            let a = to_screen(q.x, q.y);
+            for dep in &q.dependencies {
+                if let Some((dx,dy)) = by_id.get(dep.as_str()) {
+                    let b = to_screen(*dx, *dy);
+                    painter.line_segment([b, a], egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 110, 140)));
+                }
+            }
+        }
+
+        clicked
     }
 
     fn ui_mods(&mut self, ui: &mut egui::Ui) {
@@ -971,9 +2144,281 @@ StartupEvents.registry('item', (event) => {
 });
 "#;
 
+
+
+fn resolve_item_icon_path(asset_roots: &[PathBuf], item: &str) -> Option<PathBuf> {
+    // Best-effort for item ids like "mod:item" / "mod:item{...}" or texture paths.
+    let s = item.trim();
+    if s.is_empty() { return None; }
+    // if it's already a texture/asset path (e.g. atm:textures/foo.png or foo.png) resolve as asset
+    if s.contains('/') || s.ends_with(".png") {
+        if let Some(p) = resolve_asset_path(asset_roots, s) { return Some(p); }
+    }
+    let base = s.split('{').next().unwrap_or(s).split('[').next().unwrap_or(s);
+    let (ns, name) = if let Some((ns, rest)) = base.split_once(':') { (ns, rest) } else { ("minecraft", base) };
+    let name = name.trim();
+    if ns.is_empty() || name.is_empty() { return None; }
+    // common locations
+    let candidates = [
+        (ns.to_string(), format!("textures/item/{}.png", name)),
+        (ns.to_string(), format!("textures/block/{}.png", name)),
+        (ns.to_string(), format!("textures/items/{}.png", name)),
+        (ns.to_string(), format!("textures/blocks/{}.png", name)),
+        (ns.to_string(), format!("textures/{}.png", name)),
+    ];
+    for root in asset_roots {
+        for (cns, rel) in &candidates {
+            let p = root.join(cns).join(rel);
+            if p.exists() { return Some(p); }
+            let p2 = root.join("assets").join(cns).join(rel);
+            if p2.exists() { return Some(p2); }
+        }
+    }
+    // last resort: shallow search in namespace textures dirs
+    for root in asset_roots {
+        for tex_dir in [
+            root.join(ns).join("textures/item"),
+            root.join(ns).join("textures/block"),
+            root.join(ns).join("textures"),
+            root.join("assets").join(ns).join("textures/item"),
+            root.join("assets").join(ns).join("textures/block"),
+        ] {
+            let p = tex_dir.join(format!("{}.png", name));
+            if p.exists() { return Some(p); }
+        }
+    }
+    None
+}
+
+fn resolve_item_icon_path_cached(
+    cache: &mut std::collections::HashMap<String, Option<PathBuf>>,
+    asset_roots: &[PathBuf],
+    item: &str,
+) -> Option<PathBuf> {
+    if let Some(v) = cache.get(item) {
+        return v.clone();
+    }
+    // Fast path: asset roots, then on-disk extracted icon cache. No jar scanning here.
+    let mut resolved = resolve_item_icon_path(asset_roots, item);
+    if resolved.is_none() {
+        resolved = resolve_item_icon_from_disk_cache(item);
+    }
+    if resolved.is_some() {
+        cache.insert(item.to_string(), resolved.clone());
+    }
+    resolved
+}
+
+fn resolve_item_icon_from_disk_cache(item: &str) -> Option<PathBuf> {
+    let s = item.trim();
+    if s.is_empty() { return None; }
+    let base = s.split('{').next().unwrap_or(s).split('[').next().unwrap_or(s);
+    let (ns, name) = if let Some((ns, rest)) = base.split_once(':') { (ns, rest) } else { ("minecraft", base) };
+    let name = name.trim();
+    if ns.is_empty() || name.is_empty() { return None; }
+    let cache_base = dirs_icon_cache_dir()?;
+    let p = cache_base.join(ns).join(format!("{}.png", name));
+    if p.exists() { return Some(p); }
+    None
+}
+
+impl KubeQuestApp {
+    fn poll_icon_results(&mut self, ctx: &egui::Context) {
+        let mut got_any = false;
+        let mut done = false;
+        if let Some(rx) = &self.icon_rx {
+            while let Ok((key, val)) = rx.try_recv() {
+                self.icon_texture_cache.insert(key.clone(), val);
+                self.icon_jobs_queued.remove(&key);
+                self.icon_loading_done += 1;
+                got_any = true;
+            }
+            // if disconnected and nothing queued, we're done
+            if self.icon_jobs_queued.is_empty() && self.icon_loading_total > 0 && self.icon_loading_done >= self.icon_loading_total {
+                done = true;
+            }
+        }
+        if got_any {
+            ctx.request_repaint();
+        }
+        if self.icon_loading_total > 0 && (self.icon_loading_done < self.icon_loading_total) {
+            // keep polling while background work is in flight
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if done {
+            self.icon_rx = None;
+        }
+    }
+
+    fn kickoff_icon_preload(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Option<PathBuf>)>();
+        self.icon_rx = Some(rx);
+        self.icon_jobs_queued.clear();
+        self.icon_loading_done = 0;
+        self.icon_loading_total = 0;
+
+        let asset_roots = self.modpack.as_ref().map(|m| m.asset_roots.clone()).unwrap_or_default();
+        let mods_dir = self.modpack.as_ref().and_then(|m| m.mods_dir.clone());
+        let jar_mods: Vec<(PathBuf, Option<String>)> = self.jar_mods.iter().map(|j| (j.jar_path.clone(), j.mod_id.clone())).collect();
+
+        // collect icon ids from quests
+        let mut icons: Vec<String> = Vec::new();
+        for qf in &self.quest_files {
+            if let Some(icon) = qf.root.get("icon") {
+                let id = crate::quests::model::item_display_id(icon);
+                if !id.is_empty() { icons.push(id); }
+            }
+            if let Some(quests) = qf.root.get("quests").and_then(|v| v.as_list()) {
+                for q in quests {
+                    let icon = crate::quests::model::quest_icon(q);
+                    if !icon.is_empty() { icons.push(icon); }
+                }
+            }
+        }
+        icons.sort();
+        icons.dedup();
+
+        let mut pending: Vec<String> = Vec::new();
+        for icon in icons {
+            if self.icon_texture_cache.contains_key(&icon) || self.icon_jobs_queued.contains(&icon) { continue; }
+            if let Some(p) = resolve_item_icon_path(&asset_roots, &icon) {
+                self.icon_texture_cache.insert(icon, Some(p));
+                continue;
+            }
+            if let Some(p) = resolve_item_icon_from_disk_cache(&icon) {
+                self.icon_texture_cache.insert(icon, Some(p));
+                continue;
+            }
+            let Some(_) = mods_dir.as_ref() else {
+                self.icon_texture_cache.insert(icon, None);
+                continue;
+            };
+            self.icon_jobs_queued.insert(icon.clone());
+            pending.push(icon);
+        }
+
+        self.icon_loading_total = pending.len();
+        if pending.is_empty() {
+            self.icon_rx = None;
+            return;
+        }
+
+        let md = mods_dir.unwrap();
+        std::thread::spawn(move || {
+            for icon in pending {
+                let resolved = resolve_item_icon_from_jars(&md, &jar_mods, &icon);
+                if tx.send((icon, resolved)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+
+fn resolve_item_icon_from_jars(mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<String>)], item: &str) -> Option<PathBuf> {
+    let s = item.trim();
+    let base = s.split('{').next().unwrap_or(s).split('[').next().unwrap_or(s);
+    let (ns, name) = if let Some((ns, rest)) = base.split_once(':') { (ns, rest) } else { ("minecraft", base) };
+    let name = name.trim();
+    if ns.is_empty() || name.is_empty() { return None; }
+    let rels = [
+        format!("assets/{}/textures/item/{}.png", ns, name),
+        format!("assets/{}/textures/block/{}.png", ns, name),
+        format!("assets/{}/textures/items/{}.png", ns, name),
+        format!("assets/{}/textures/blocks/{}.png", ns, name),
+    ];
+    let cache_base = dirs_icon_cache_dir()?;
+    let out = cache_base.join(ns).join(format!("{}.png", name));
+    if out.exists() { return Some(out); }
+
+    // Prefer jars whose mod_id matches namespace, then try all jars.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut rest: Vec<PathBuf> = Vec::new();
+    for (jar_path, mod_id) in jar_mods {
+        let matches = mod_id.as_deref().map(|m| m.eq_ignore_ascii_case(ns)).unwrap_or(false)
+            || jar_path.file_name().and_then(|x| x.to_str()).map(|n| n.to_lowercase().contains(&ns.to_lowercase())).unwrap_or(false);
+        if matches { candidates.push(jar_path.clone()); } else { rest.push(jar_path.clone()); }
+    }
+    // if nothing matched by mod_id/filename, fall back to all
+    if candidates.is_empty() { candidates = rest.clone(); rest.clear(); }
+    candidates.extend(rest);
+
+    for p in candidates {
+        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        if ext != "jar" && ext != "zip" { continue; }
+        let file = match std::fs::File::open(&p) { Ok(f) => f, Err(_) => continue };
+        let mut archive = match zip::ZipArchive::new(file) { Ok(a) => a, Err(_) => continue };
+        for rel in &rels {
+            if let Ok(mut zf) = archive.by_name(rel) {
+                if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
+                let mut buf = Vec::new();
+                use std::io::Read;
+                if zf.read_to_end(&mut buf).is_ok() && std::fs::write(&out, &buf).is_ok() {
+                    return Some(out);
+                }
+            }
+        }
+    }
+
+    // fallback: shallow walk if jar_mods list was empty (shouldn't happen)
+    if jar_mods.is_empty() {
+        if let Ok(entries) = std::fs::read_dir(mods_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+                if ext != "jar" && ext != "zip" { continue; }
+                let file = match std::fs::File::open(&p) { Ok(f) => f, Err(_) => continue };
+                let mut archive = match zip::ZipArchive::new(file) { Ok(a) => a, Err(_) => continue };
+                for rel in &rels {
+                    if let Ok(mut zf) = archive.by_name(rel) {
+                        if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
+                        let mut buf = Vec::new();
+                        use std::io::Read;
+                        if zf.read_to_end(&mut buf).is_ok() && std::fs::write(&out, &buf).is_ok() { return Some(out); }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn dirs_icon_cache_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
+    Some(home.join(".config").join("kubequest").join("icon_cache"))
+}
+
+fn resolve_asset_path(asset_roots: &[PathBuf], asset: &str) -> Option<PathBuf> {
+    // FTB quest images use namespaced paths like "atm:textures/questpics/aether/aether_cloud1.png"
+    let (namespace, rel) = if let Some((ns, rest)) = asset.split_once(':') {
+        (ns, rest)
+    } else {
+        ("minecraft", asset)
+    };
+    let rel = rel.trim_start_matches('/');
+    for root in asset_roots {
+        // root may be .../kubejs/assets (contains namespace dirs) OR .../resourcepacks/MyPack/assets
+        let direct = root.join(namespace).join(rel);
+        if direct.exists() { return Some(direct); }
+        // if root itself is a resourcepack folder containing assets/, also try root/assets/ns/rel
+        let nested = root.join("assets").join(namespace).join(rel);
+        if nested.exists() { return Some(nested); }
+        // sometimes path already includes assets/...
+        let as_is = root.join(asset);
+        if as_is.exists() { return Some(as_is); }
+    }
+    None
+}
+
 fn make_hex_id() -> String {
-    // Simple random-ish hex ID (not crypto). Uses system time.
+    // FTBQuests uses hex-like ids; keep it simple/random-ish from time.
     use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    format!("{:016X}", (nanos as u64) ^ ((nanos >> 17) as u64) ^ 0xA5A5_5A5A_1234_5678u64)
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{:016X}", (nanos as u64) ^ ((nanos >> 17) as u64))
+}
+
+fn set_or_remove_str(v: &mut snbt::SnbtValue, key: &str, val: &str) {
+    if val.trim().is_empty() { v.remove(key); } else { v.set(key, snbt::SnbtValue::String(val.to_string())); }
 }

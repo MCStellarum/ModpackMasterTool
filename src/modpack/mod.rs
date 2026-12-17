@@ -15,6 +15,7 @@ pub struct Modpack {
     pub mods_dir: Option<PathBuf>,
     pub modlist_html: Option<PathBuf>,
     pub probe_dirs: Vec<PathBuf>,
+    pub asset_roots: Vec<PathBuf>,
 }
 
 impl Modpack {
@@ -48,6 +49,28 @@ impl Modpack {
             if cand.exists() { probe_dirs.push(cand); }
         }
 
+        let mut asset_roots = Vec::new();
+        for cand in [
+            minecraft.join("kubejs/assets"),
+            minecraft.join("kubegroovy/assets"),
+            minecraft.join("config/ftbquests/assets"),
+            minecraft.join("resourcepacks"), // may contain folders with assets/
+        ] {
+            if cand.exists() { asset_roots.push(cand); }
+        }
+        // also include resourcepack subfolders that look like assets roots
+        let rp = minecraft.join("resourcepacks");
+        if rp.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&rp) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && p.join("assets").is_dir() {
+                        asset_roots.push(p.join("assets"));
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             root,
             minecraft,
@@ -57,6 +80,7 @@ impl Modpack {
             mods_dir,
             modlist_html,
             probe_dirs,
+            asset_roots,
         })
     }
 

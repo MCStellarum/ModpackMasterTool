@@ -1,4 +1,5 @@
 mod app;
+mod instances;
 mod kubejs;
 mod modpack;
 mod quests;

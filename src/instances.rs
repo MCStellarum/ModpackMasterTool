@@ -1,0 +1,297 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedInstance {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstanceLibrary {
+    #[serde(default)]
+    pub saved: Vec<SavedInstance>,
+    #[serde(default)]
+    pub folders: Vec<String>,
+}
+
+impl InstanceLibrary {
+    pub fn load() -> Self {
+        let Some(path) = config_file() else { return Self::default(); };
+        let Ok(text) = std::fs::read_to_string(&path) else { return Self::default(); };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let Some(path) = config_file() else {
+            anyhow::bail!("could not determine config directory");
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create config dir {}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn add_saved(&mut self, name: String, path: String) -> bool {
+        let norm = normalize_path(&path);
+        if let Some(existing) = self.saved.iter_mut().find(|s| normalize_path(&s.path) == norm) {
+            existing.name = name;
+            return false;
+        }
+        self.saved.push(SavedInstance { name, path });
+        true
+    }
+
+    pub fn remove_saved(&mut self, path: &str) {
+        let norm = normalize_path(path);
+        self.saved.retain(|s| normalize_path(&s.path) != norm);
+    }
+
+    pub fn add_folder(&mut self, path: String) -> bool {
+        let norm = normalize_path(&path);
+        if self.folders.iter().any(|f| normalize_path(f) == norm) {
+            return false;
+        }
+        self.folders.push(path);
+        true
+    }
+
+    pub fn remove_folder(&mut self, path: &str) {
+        let norm = normalize_path(path);
+        self.folders.retain(|f| normalize_path(f) != norm);
+    }
+}
+
+pub fn scan_folder(folder: &str) -> Vec<SavedInstance> {
+    let root = PathBuf::from(folder);
+    let Ok(entries) = std::fs::read_dir(&root) else { return Vec::new(); };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if looks_like_instance(&path) {
+            let name = instance_name(&path);
+            out.push(SavedInstance {
+                name,
+                path: path.display().to_string(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.path.cmp(&b.path)));
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherDefault {
+    pub launcher: &'static str,
+    pub path: String,
+    pub exists: bool,
+}
+
+pub fn default_instance_folders() -> Vec<LauncherDefault> {
+    let mut out = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut push = |launcher: &'static str, p: PathBuf| {
+        let path = p.display().to_string();
+        let key = normalize_path(&path);
+        if seen.insert(key) {
+            let exists = p.is_dir();
+            out.push(LauncherDefault { launcher, path, exists });
+        }
+    };
+
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(h) = &home {
+            // Prism Launcher (common on Arch/Linux)
+            push("Prism Launcher", h.join(".local/share/PrismLauncher/instances"));
+            push("Prism Launcher (Flatpak)", h.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances"));
+
+            // MultiMC
+            push("MultiMC", h.join(".local/share/multimc/instances"));
+            push("MultiMC", h.join(".local/share/MultiMC/instances"));
+
+            // Modrinth App (official / common names)
+            push("Modrinth App", h.join(".config/com.modrinth.theseus/profiles"));
+            push("Modrinth App (Flatpak)", h.join(".var/app/com.modrinth.ModrinthApp/config/com.modrinth.theseus/profiles"));
+
+            // CurseForge (Linux installs vary; include common locations)
+            push("CurseForge", h.join(".config/curseforge/minecraft/Instances"));
+            push("CurseForge", h.join(".curseforge/minecraft/Instances"));
+            push("CurseForge", h.join("curseforge/minecraft/Instances"));
+            push("CurseForge (GFLauncher)", h.join(".local/share/gflauncher/Instances"));
+        }
+        if let Some(d) = &data_home {
+            push("Prism Launcher", d.join("PrismLauncher/instances"));
+            push("MultiMC", d.join("multimc/instances"));
+            push("MultiMC", d.join("MultiMC/instances"));
+        }
+        if let Some(c) = &config_home {
+            push("Modrinth App", c.join("com.modrinth.theseus/profiles"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(h) = &home {
+            push("Prism Launcher", h.join("Library/Application Support/PrismLauncher/instances"));
+            push("MultiMC", h.join("Library/Application Support/MultiMC/instances"));
+            push("Modrinth App", h.join("Library/Application Support/com.modrinth.theseus/profiles"));
+            push("CurseForge", h.join("Library/Application Support/curseforge/minecraft/Instances"));
+            push("CurseForge", h.join("Documents/curseforge/minecraft/Instances"));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let userprofile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        if let Some(roam) = &appdata {
+            push("Prism Launcher", roam.join("PrismLauncher/instances"));
+        }
+        if let Some(local) = &local {
+            push("MultiMC", local.join("MultiMC/instances"));
+        }
+        if let Some(up) = &userprofile {
+            push("CurseForge", up.join("curseforge/minecraft/Instances"));
+            push("Modrinth App", up.join("AppData/Roaming/com.modrinth.theseus/profiles"));
+        }
+    }
+
+    out
+}
+
+pub fn looks_like_instance(dir: &Path) -> bool {
+    dir.is_dir()
+        && (dir.join("instance.cfg").exists()
+            || dir.join("minecraft").exists()
+            || dir.join(".minecraft").exists()
+            || dir.join("mods").exists()
+            || dir.join("config").exists()
+            || dir.join("kubejs").exists())
+}
+
+pub fn instance_name(path: &Path) -> String {
+    let cfg = path.join("instance.cfg");
+    if let Ok(text) = std::fs::read_to_string(cfg) {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("name=") {
+                let n = rest.trim();
+                if !n.is_empty() {
+                    return n.to_string();
+                }
+            }
+        }
+    }
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("instance")
+        .to_string()
+}
+
+fn config_file() -> Option<PathBuf> {
+    config_dir().map(|p| p.join("instances.json"))
+}
+
+fn config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("KubeQuest"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join("Library/Application Support/KubeQuest"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|p| p.join(".config"))
+            })
+            .map(|p| p.join("kubequest"))
+    }
+}
+
+fn normalize_path(p: &str) -> String {
+    let trimmed = p.trim().trim_end_matches(['/', '\\']);
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_string()
+    }
+}
+
+pub fn config_location_label() -> String {
+    config_file()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(unknown config location)".to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppState {
+    #[serde(default)]
+    pub last_modpack_path: String,
+    #[serde(default = "default_true")]
+    pub resume_last_project: bool,
+}
+
+fn default_true() -> bool { true }
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self { last_modpack_path: String::new(), resume_last_project: true }
+    }
+}
+
+impl AppState {
+    pub fn load() -> Self {
+        let Some(path) = state_file() else { return Self::default(); };
+        let Ok(text) = std::fs::read_to_string(&path) else { return Self::default(); };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let Some(path) = state_file() else { anyhow::bail!("could not determine config directory"); };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create config dir {}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+        Ok(())
+    }
+}
+
+fn state_file() -> Option<PathBuf> {
+    config_dir().map(|p| p.join("app_state.json"))
+}
+
+pub fn state_location_label() -> String {
+    state_file().map(|p| p.display().to_string()).unwrap_or_else(|| "(unknown state location)".to_string())
+}
+

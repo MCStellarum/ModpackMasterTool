@@ -24,6 +24,15 @@ impl SnbtValue {
     pub fn as_list(&self) -> Option<&Vec<SnbtValue>> {
         match self { SnbtValue::List(v) => Some(v), _ => None }
     }
+    pub fn as_list_mut(&mut self) -> Option<&mut Vec<SnbtValue>> {
+        match self { SnbtValue::List(v) => Some(v), _ => None }
+    }
+    pub fn as_compound_mut(&mut self) -> Option<&mut Vec<(String, SnbtValue)>> {
+        match self { SnbtValue::Compound(m) => Some(m), _ => None }
+    }
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut SnbtValue> {
+        self.as_compound_mut()?.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
     pub fn get(&self, key: &str) -> Option<&SnbtValue> {
         self.as_compound()?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
