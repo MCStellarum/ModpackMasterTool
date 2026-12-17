@@ -97,6 +97,7 @@ pub struct KubeQuestApp {
 
 #[derive(Debug, Clone)]
 struct QuestMapImage {
+    index: usize,
     path: String,
     x: f64,
     y: f64,
@@ -1183,10 +1184,11 @@ impl KubeQuestApp {
                     if self.show_quest_map {
                         let mut map_images: Vec<QuestMapImage> = Vec::new();
                         if let Some(list) = qf.root.get("images").and_then(|v| v.as_list()) {
-                            for img in list {
+                            for (img_idx, img) in list.iter().enumerate() {
                                 let path = img.get_str("image").unwrap_or("").to_string();
                                 if path.is_empty() { continue; }
                                 map_images.push(QuestMapImage {
+                                    index: img_idx,
                                     path: path.clone(),
                                     x: img.get_f64("x").unwrap_or(0.0),
                                     y: img.get_f64("y").unwrap_or(0.0),
@@ -1833,14 +1835,14 @@ impl KubeQuestApp {
         ui.set_clip_rect(rect);
 
         // chapter art images (FTBQuests images[]). Coordinates/sizes are in quest-space units (1.0 = 1 grid).
-        for (img_idx, img) in map_images.iter().enumerate() {
+        for img in map_images.iter() {
             let Some(resolved) = resolve_asset_path(asset_roots, &img.path) else { continue; };
             let center_pt = to_screen(img.x, img.y);
             let size = egui::vec2((img.w as f32) * state.zoom, (img.h as f32) * state.zoom);
             if size.x.abs() < 1.0 || size.y.abs() < 1.0 { continue; }
             let img_rect = egui::Rect::from_center_size(center_pt, size);
             if !img_rect.intersects(rect) { continue; }
-            let selected_img = self.selected_quest_image == Some(img_idx);
+            let selected_img = self.selected_quest_image == Some(img.index);
             // Only draw unrotated images for now; rotated images are listed in the assets panel.
             if img.rotation.abs() < 0.001 {
                 let uri = format!("file://{}", resolved.display());
@@ -1917,12 +1919,12 @@ impl KubeQuestApp {
         if clicked.is_none() {
             if let Some(pp) = pointer {
                 if resp.clicked() {
-                    for (img_idx, img) in map_images.iter().enumerate().rev() {
+                    for img in map_images.iter().rev() {
                         let center_pt = to_screen(img.x, img.y);
                         let size = egui::vec2((img.w as f32) * state.zoom, (img.h as f32) * state.zoom);
                         let img_rect = egui::Rect::from_center_size(center_pt, size);
                         if img_rect.contains(pp) {
-                            clicked_image = Some(img_idx);
+                            clicked_image = Some(img.index);
                             break;
                         }
                     }
