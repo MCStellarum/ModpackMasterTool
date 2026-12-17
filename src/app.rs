@@ -1890,8 +1890,14 @@ impl KubeQuestApp {
                         .paint_at(ui, node_rect.shrink(2.0));
                     painter.rect_stroke(node_rect, 2.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
                     drew_icon = true;
+                } else if self.icon_jobs_queued.contains(&q.icon) {
+                    // Still resolving from mod jars/assets: show question mark until the real icon loads.
+                    painter.rect_filled(node_rect, 3.0, egui::Color32::from_rgb(60, 52, 72));
+                    painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(170, 150, 200) }), egui::StrokeKind::Inside);
+                    painter.text(node_rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), egui::Color32::from_rgb(210, 190, 240));
+                    drew_icon = true;
                 } else {
-                    // Missing icon: purple question-mark box (FTBQuests-style fallback).
+                    // Missing icon: purple question-mark box (FTBQuests-style fallback) only after lookup finished.
                     painter.rect_filled(node_rect, 3.0, egui::Color32::from_rgb(74, 32, 96));
                     painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(170, 90, 200) }), egui::StrokeKind::Inside);
                     painter.text(node_rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), egui::Color32::from_rgb(220, 160, 255));
@@ -1899,10 +1905,10 @@ impl KubeQuestApp {
                 }
             }
             if !drew_icon {
-                // default to purple question-mark for missing icon
-                painter.rect_filled(node_rect, 3.0, egui::Color32::from_rgb(74, 32, 96));
-                painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(170, 90, 200) }), egui::StrokeKind::Inside);
-                painter.text(node_rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(16.0), egui::Color32::from_rgb(220, 160, 255));
+                // No icon id at all: show neutral placeholder.
+                painter.rect_filled(node_rect, 3.0, egui::Color32::from_rgb(55, 60, 68));
+                painter.rect_stroke(node_rect, 3.0, egui::Stroke::new(1.0, if selected { egui::Color32::WHITE } else { egui::Color32::from_gray(140) }), egui::StrokeKind::Inside);
+                painter.text(node_rect.center(), egui::Align2::CENTER_CENTER, "•", egui::FontId::proportional(14.0), egui::Color32::from_gray(210));
             }
             if let Some(pp) = pointer {
                 if resp.clicked() && node_rect.expand(2.0).contains(pp) {
@@ -2341,12 +2347,13 @@ impl KubeQuestApp {
                 self.icon_texture_cache.insert(icon, Some(p));
                 continue;
             }
-            let Some(_) = mods_dir.as_ref() else {
+            // Queue for jar lookup even if mods_dir is missing; worker will also try fallbacks later if we add any.
+            if mods_dir.is_some() {
+                self.icon_jobs_queued.insert(icon.clone());
+                pending.push(icon);
+            } else {
                 self.icon_texture_cache.insert(icon, None);
-                continue;
-            };
-            self.icon_jobs_queued.insert(icon.clone());
-            pending.push(icon);
+            }
         }
 
         self.icon_loading_total = pending.len();
@@ -2425,7 +2432,7 @@ fn find_material_set_texture<R: std::io::Read + std::io::Seek>(archive: &mut zip
     None
 }
 
-fn resolve_item_icon_from_jars(mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<String>)], item: &str) -> Option<PathBuf> {
+fn resolve_item_icon_from_jars(_mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<String>)], item: &str) -> Option<PathBuf> {
     let s = item.trim();
     let base = s.split('{').next().unwrap_or(s).split('[').next().unwrap_or(s);
     let (ns, name) = if let Some((ns, rest)) = base.split_once(':') { (ns, rest) } else { ("minecraft", base) };
@@ -2443,6 +2450,7 @@ fn resolve_item_icon_from_jars(mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<
             rels.push(format!("assets/{}/textures/{}.png", ns, p));
             rels.push(format!("assets/{}/textures/item/{}.png", ns, p));
             rels.push(format!("assets/{}/textures/block/{}.png", ns, p));
+            rels.push(format!("assets/{}/textures/gui/{}.png", ns, p));
         }
     } else {
         rels.push(format!("assets/{}/textures/item/{}.png", ns, name));
@@ -2451,7 +2459,7 @@ fn resolve_item_icon_from_jars(mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<
         rels.push(format!("assets/{}/textures/blocks/{}.png", ns, name));
     }
 
-    let cache_base = dirs_icon_cache_dir()?;
+    let cache_base = match dirs_icon_cache_dir() { Some(p) => p, None => return None };
     let safe_name = name.replace(['/', '\\', ':'], "_");
     let out = cache_base.join(ns).join(format!("{}.png", safe_name));
     if out.exists() { return Some(out); }
@@ -2473,52 +2481,114 @@ fn resolve_item_icon_from_jars(mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<
         if ext != "jar" && ext != "zip" { continue; }
         let file = match std::fs::File::open(&p) { Ok(f) => f, Err(_) => continue };
         let mut archive = match zip::ZipArchive::new(file) { Ok(a) => a, Err(_) => continue };
-        for rel in &rels {
-            if let Ok(mut zf) = archive.by_name(rel) {
-                if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
+        if let Some(found) = find_icon_in_archive(&mut archive, ns, name, &rels) {
+            if let Ok(mut zf) = archive.by_name(&found) {
                 let mut buf = Vec::new();
                 use std::io::Read;
-                if zf.read_to_end(&mut buf).is_ok() && std::fs::write(&out, &buf).is_ok() {
-                    return Some(out);
-                }
-            }
-        }
-
-        // Best-effort fallback for generated material icons (e.g. GTCEu): look for
-        // material_sets/*/<suffix>.png when the item id ends with a known material shape.
-        if let Some(fallback_rel) = find_material_set_texture(&mut archive, ns, name) {
-            if let Ok(mut zf) = archive.by_name(&fallback_rel) {
-                if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
-                let mut buf = Vec::new();
-                use std::io::Read;
-                if zf.read_to_end(&mut buf).is_ok() && std::fs::write(&out, &buf).is_ok() {
-                    return Some(out);
-                }
-            }
-        }
-    }
-
-    // fallback: shallow walk if jar_mods list was empty (shouldn't happen)
-    if jar_mods.is_empty() {
-        if let Ok(entries) = std::fs::read_dir(mods_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
-                if ext != "jar" && ext != "zip" { continue; }
-                let file = match std::fs::File::open(&p) { Ok(f) => f, Err(_) => continue };
-                let mut archive = match zip::ZipArchive::new(file) { Ok(a) => a, Err(_) => continue };
-                for rel in &rels {
-                    if let Ok(mut zf) = archive.by_name(rel) {
-                        if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
-                        let mut buf = Vec::new();
-                        use std::io::Read;
-                        if zf.read_to_end(&mut buf).is_ok() && std::fs::write(&out, &buf).is_ok() { return Some(out); }
+                if zf.read_to_end(&mut buf).is_ok() {
+                    if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
+                    if std::fs::write(&out, &buf).is_ok() {
+                        return Some(out);
                     }
                 }
             }
         }
     }
     None
+}
+
+fn find_icon_in_archive<R: std::io::Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>, ns: &str, name: &str, rels: &[String]) -> Option<String> {
+    // 1) direct texture paths
+    for rel in rels {
+        if archive.by_name(rel).is_ok() { return Some(rel.clone()); }
+    }
+
+    // 2) model-referenced texture (item model -> textures.layer0, block model -> textures.*)
+    for model_rel in [
+        format!("assets/{}/models/item/{}.json", ns, name),
+        format!("assets/{}/models/block/{}.json", ns, name),
+    ] {
+        if let Some(tex) = texture_from_model(archive, &model_rel, 0) {
+            let rel = texture_ref_to_path(ns, &tex);
+            if archive.by_name(&rel).is_ok() { return Some(rel); }
+            let tex_path = tex.split(':').nth(1).unwrap_or(&tex).trim_start_matches('/');
+            let rel2 = format!("assets/{}/textures/{}.png", ns, tex_path);
+            if archive.by_name(&rel2).is_ok() { return Some(rel2); }
+        }
+    }
+
+    // 3) material-set fallback (e.g. alltheores:osmium_ingot -> textures/item/material_sets/metallic/ingot.png)
+    if let Some(rel) = find_material_set_texture(archive, ns, name) {
+        return Some(rel);
+    }
+
+    // 4) fuzzy: any texture file whose basename matches the item name
+    let needle_item = format!("/{}.png", name.to_lowercase());
+    let mut fallback: Option<String> = None;
+    for i in 0..archive.len() {
+        let Ok(file) = archive.by_index(i) else { continue; };
+        let n = file.name().to_string();
+        let nl = n.to_lowercase();
+        if !nl.starts_with(&format!("assets/{}/textures/", ns.to_lowercase())) { continue; }
+        if !nl.ends_with(".png") { continue; }
+        if nl.ends_with(&needle_item) {
+            if nl.contains("/textures/item/") { return Some(n); }
+            if nl.contains("/textures/block/") && fallback.is_none() { fallback = Some(n.clone()); }
+            if fallback.is_none() { fallback = Some(n); }
+        }
+    }
+    fallback
+}
+
+fn texture_from_model<R: std::io::Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>, model_rel: &str, depth: usize) -> Option<String> {
+    if depth > 4 { return None; }
+    let mut buf = String::new();
+    {
+        let mut f = archive.by_name(model_rel).ok()?;
+        use std::io::Read;
+        f.read_to_string(&mut buf).ok()?;
+    }
+    let v: serde_json::Value = serde_json::from_str(&buf).ok()?;
+    if let Some(textures) = v.get("textures").and_then(|t| t.as_object()) {
+        for key in ["layer0", "front", "top", "side", "particle", "all", "texture", "end", "inside", "0", "1"] {
+            if let Some(s) = textures.get(key).and_then(|x| x.as_str()) {
+                if !s.starts_with('#') { return Some(s.to_string()); }
+            }
+        }
+        for (_k, val) in textures {
+            if let Some(s) = val.as_str() {
+                if !s.starts_with('#') { return Some(s.to_string()); }
+            }
+        }
+    }
+    if let Some(parent) = v.get("parent").and_then(|p| p.as_str()) {
+        let parent_rel = model_ref_to_path(parent);
+        if let Some(rel) = parent_rel {
+            if let Some(found) = texture_from_model(archive, &rel, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn model_ref_to_path(model_ref: &str) -> Option<String> {
+    let r = model_ref.trim();
+    if r.is_empty() || r.starts_with('#') { return None; }
+    let (ns, path) = if let Some((ns, p)) = r.split_once(':') { (ns, p) } else { ("minecraft", r) };
+    let path = path.trim_start_matches('/');
+    let path = if path.starts_with("models/") { path.to_string() } else { format!("models/{}", path) };
+    let path = if path.ends_with(".json") { path } else { format!("{}.json", path) };
+    Some(format!("assets/{}/{}", ns, path))
+}
+
+fn texture_ref_to_path(default_ns: &str, tex_ref: &str) -> String {
+    let r = tex_ref.trim();
+    let (ns, path) = if let Some((ns, p)) = r.split_once(':') { (ns, p) } else { (default_ns, r) };
+    let path = path.trim_start_matches('/');
+    let path = if path.starts_with("textures/") { path.to_string() } else { format!("textures/{}", path) };
+    let path = if path.ends_with(".png") { path } else { format!("{}.png", path) };
+    format!("assets/{}/{}", ns, path)
 }
 
 fn dirs_icon_cache_dir() -> Option<PathBuf> {
