@@ -124,15 +124,47 @@ fn load_one(path: &Path, kind: QuestFileKind, lang: &std::collections::HashMap<S
 
 fn load_lang_map(dir: &Path) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
-    let lang_dir = dir.join("lang");
-    if !lang_dir.exists() { return map; }
 
-    // Prefer en_us, then others.
-    let mut files: Vec<std::path::PathBuf> = WalkDir::new(&lang_dir).min_depth(1).into_iter()
-        .filter_map(|e| e.ok())
-        .map(|e| e.into_path())
-        .filter(|p| p.is_file() && is_quest_file(p))
-        .collect();
+    // Collect candidate lang files from multiple locations:
+    // 1) <quests_dir>/lang/  (native FTBQuests lang location)
+    // 2) <minecraft>/kubejs/assets/*/lang/  (FTB Quest Localizer / KubeJS lang packs)
+    // 3) <minecraft>/config/ftbquests/lang/ (some packs)
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+
+    let lang_dir = dir.join("lang");
+    if lang_dir.exists() {
+        collect_lang_files(&lang_dir, &mut files);
+    }
+
+    // Walk up from quests dir to find the minecraft root, then scan kubejs assets.
+    if let Some(mc_root) = find_minecraft_root(dir) {
+        let kube_assets = mc_root.join("kubejs/assets");
+        if kube_assets.is_dir() {
+            // Prefer ftbquestlocalizer namespace first, then others.
+            if let Ok(entries) = std::fs::read_dir(&kube_assets) {
+                let mut ns_dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+                ns_dirs.sort_by_key(|p| {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                    if name == "ftbquestlocalizer" { 0 }
+                    else if name.contains("ftbquest") || name.contains("quest") { 1 }
+                    else { 2 }
+                });
+                for ns in ns_dirs {
+                    let lang = ns.join("lang");
+                    if lang.is_dir() {
+                        collect_lang_files(&lang, &mut files);
+                    }
+                }
+            }
+        }
+        // Also check config/ftbquests/lang
+        let cfg_lang = mc_root.join("config/ftbquests/lang");
+        if cfg_lang.is_dir() {
+            collect_lang_files(&cfg_lang, &mut files);
+        }
+    }
+
+    // Sort: en_us first, then others. Stable so ftbquestlocalizer (added first) stays preferred within same locale.
     files.sort_by_key(|p| {
         let name = p.to_string_lossy().to_lowercase();
         if name.contains("en_us") { 0 } else { 1 }
@@ -146,16 +178,76 @@ fn load_lang_map(dir: &Path) -> std::collections::HashMap<String, String> {
             FileFormat::Json5 => json5::from_str::<serde_json::Value>(&text).ok().map(json_to_snbt),
         };
         let Some(value) = value else { continue; };
-        if let Some(entries) = value.as_compound() {
-            for (k, v) in entries {
-                if map.contains_key(k) { continue; }
-                if let Some(s) = lang_value_to_string(v) {
-                    map.insert(k.clone(), s);
-                }
+        ingest_lang_value(&value, &mut map);
+    }
+    map
+}
+
+fn collect_lang_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in WalkDir::new(dir).min_depth(1).max_depth(2).into_iter().filter_map(|e| e.ok()) {
+        let p = entry.into_path();
+        if p.is_file() {
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(ext, "json" | "snbt" | "json5" | "lang") {
+                out.push(p);
             }
         }
     }
-    map
+}
+
+fn find_minecraft_root(quests_dir: &Path) -> Option<std::path::PathBuf> {
+    // quests_dir is usually <mc>/config/ftbquests/quests
+    let mut cur = Some(quests_dir);
+    for _ in 0..6 {
+        let c = cur?;
+        if c.join("kubejs").is_dir() || c.join("mods").is_dir() || c.join("config").is_dir() {
+            // make sure this looks like the minecraft root (not config/ftbquests)
+            if c.join("config").is_dir() || c.join("kubejs").is_dir() {
+                return Some(c.to_path_buf());
+            }
+        }
+        cur = c.parent();
+    }
+    None
+}
+
+fn ingest_lang_value(value: &SnbtValue, map: &mut std::collections::HashMap<String, String>) {
+    // Flat format: { "key": "value", ... }
+    if let Some(entries) = value.as_compound() {
+        // Detect nested locale format: { "en_us": { "ftbquests...": "..." }, ... }
+        let looks_nested_locale = entries.iter().any(|(k, v)| {
+            let kl = k.to_lowercase();
+            (kl == "en_us" || kl == "en_gb" || kl.len() == 5 && kl.chars().nth(2) == Some('_'))
+                && v.as_compound().is_some()
+        });
+        if looks_nested_locale {
+            // Prefer en_us, then others
+            let mut locales: Vec<&(String, SnbtValue)> = entries.iter().collect();
+            locales.sort_by_key(|(k, _)| {
+                let kl = k.to_lowercase();
+                if kl == "en_us" { 0 } else { 1 }
+            });
+            for (_locale, inner) in locales {
+                if let Some(inner_entries) = inner.as_compound() {
+                    for (k, v) in inner_entries {
+                        if map.contains_key(k) { continue; }
+                        if let Some(s) = lang_value_to_string(v) {
+                            map.insert(k.clone(), s);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Flat key->value
+        for (k, v) in entries {
+            if map.contains_key(k) { continue; }
+            if let Some(s) = lang_value_to_string(v) {
+                map.insert(k.clone(), s);
+            }
+        }
+    }
 }
 
 fn lang_value_to_string(v: &SnbtValue) -> Option<String> {
