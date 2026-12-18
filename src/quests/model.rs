@@ -215,6 +215,22 @@ fn clean_display_text(s: &str) -> String {
     out.trim().to_string()
 }
 
+pub fn quest_title_key(quest_id: &str) -> String {
+    format!("quest.{}.title", quest_id)
+}
+
+pub fn quest_subtitle_key(quest_id: &str) -> String {
+    format!("quest.{}.subtitle", quest_id)
+}
+
+pub fn quest_desc_key(quest_id: &str) -> String {
+    format!("quest.{}.quest_desc", quest_id)
+}
+
+pub fn chapter_title_key(chapter_id: &str) -> String {
+    format!("chapter.{}.title", chapter_id)
+}
+
 pub fn quest_icon(v: &SnbtValue) -> String {
     // icon can be a string ("minecraft:stone") or an object ({id:"...", Count:1, components:{...}})
     match v.get("icon") {

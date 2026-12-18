@@ -175,6 +175,7 @@ pub struct KubeQuestApp {
     show_quest_map: bool,
     selected_task: Option<usize>,
     selected_reward: Option<usize>,
+    allow_lang_key_overwrite: bool,
 
     // Mods
     mod_entries: Vec<ModEntry>,
@@ -265,6 +266,7 @@ impl KubeQuestApp {
             show_quest_map: true,
             selected_task: None,
             selected_reward: None,
+            allow_lang_key_overwrite: false,
             mod_entries: Vec::new(),
             jar_mods: Vec::new(),
             mod_filter: String::new(),
@@ -1605,7 +1607,11 @@ impl KubeQuestApp {
             return;
         };
 
-        ui.label(egui::RichText::new(format!("Quest #{}  ({})", qidx, q.get_str("id").unwrap_or("?"))).strong());
+        let quest_id = q.get_str("id").unwrap_or("").to_string();
+        let chapter_id = self.quest_files.get(qf_idx).and_then(|f| f.root.get_str("id")).unwrap_or("").to_string();
+        let uses_lang = !self.quest_files.get(qf_idx).map(|f| f.lang.is_empty()).unwrap_or(true);
+
+        ui.label(egui::RichText::new(format!("Quest #{}  ({})", qidx, if quest_id.is_empty() { "?" } else { &quest_id })).strong());
         ui.small("Edits apply to memory. Save file to disk when ready.");
         ui.add_space(6.0);
 
@@ -1670,6 +1676,23 @@ impl KubeQuestApp {
             self.quest_message = "Edited quest (not saved to disk yet).".into();
             self.reload_selected_quest_editor();
             self.quest_editor_dirty = true;
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Lang / names").strong());
+        ui.small("Generate lang keys for this quest (useful for ATM-style packs). This writes to lang/en_us.snbt in the quest folder.");
+        ui.checkbox(&mut self.allow_lang_key_overwrite, "Allow overwriting existing lang keys (dup key override)");
+        if ui.button("Create/Update lang entry for this quest").clicked() {
+            self.create_lang_entry_for_selected_quest();
+        }
+        if uses_lang && !quest_id.is_empty() {
+            ui.small(format!("Title key: {} | Subtitle key: {} | Desc key: {}", model::quest_title_key(&quest_id), model::quest_subtitle_key(&quest_id), model::quest_desc_key(&quest_id)));
+        } else if !quest_id.is_empty() {
+            ui.small(format!("Suggested keys: {} / {}", model::quest_title_key(&quest_id), model::quest_subtitle_key(&quest_id)));
+        }
+        if !chapter_id.is_empty() {
+            ui.small(format!("Chapter title key: {}", model::chapter_title_key(&chapter_id)));
         }
 
         ui.add_space(8.0);
@@ -1774,6 +1797,154 @@ impl KubeQuestApp {
             }
             ui.small("For complex task fields (NBT matchers, etc.) use the raw code panel.");
         });
+    }
+
+    fn create_lang_entry_for_selected_quest(&mut self) {
+        let Some(qf_idx) = self.selected_quest_file else { self.quest_message = "Select a chapter first.".into(); return; };
+        let Some(quest_idx) = self.selected_quest else { self.quest_message = "Select a quest first.".into(); return; };
+        let (chapter_path, chapter_root) = {
+            let Some(qf) = self.quest_files.get(qf_idx) else { return; };
+            (qf.path.clone(), qf.root.clone())
+        };
+        let Some(quests) = chapter_root.get("quests").and_then(|v| v.as_list()) else {
+            self.quest_message = "Selected file has no quests list.".into(); return;
+        };
+        let Some(q) = quests.get(quest_idx) else { self.quest_message = "Quest not found.".into(); return; };
+
+        let quest_id = q.get_str("id").unwrap_or("").trim().to_string();
+        if quest_id.is_empty() {
+            self.quest_message = "Quest has no id; cannot generate lang keys.".into();
+            return;
+        }
+
+        let title = q.get_str("title").unwrap_or("").trim().to_string();
+        let subtitle = q.get_str("subtitle").unwrap_or("").trim().to_string();
+        let desc = q.get("description").and_then(|v| v.as_list())
+            .map(|l| l.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<_>>().join("\n"))
+            .or_else(|| q.get_str("description").map(|s| s.to_string()))
+            .unwrap_or_default();
+
+        if title.is_empty() && subtitle.is_empty() && desc.trim().is_empty() {
+            self.quest_message = "Nothing to write: set a title/subtitle/description first.".into();
+            return;
+        }
+
+        // Resolve quest dir (contains chapters/, lang/, data.snbt etc.)
+        let quest_dir = chapter_path.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        let Some(quest_dir) = quest_dir else {
+            self.quest_message = "Could not resolve quest directory for lang file.".into();
+            return;
+        };
+        let lang_dir = quest_dir.join("lang");
+        let lang_file = lang_dir.join("en_us.snbt");
+        if let Err(e) = std::fs::create_dir_all(&lang_dir) {
+            self.quest_message = format!("Failed to create lang dir: {e}").into();
+            return;
+        }
+
+        let mut root = if lang_file.exists() {
+            match std::fs::read_to_string(&lang_file) {
+                Ok(text) => match crate::util::snbt::parse(&text) {
+                    Ok(v) => v,
+                    Err(e) => { self.quest_message = format!("Failed to parse {}: {e:#}", lang_file.display()); return; }
+                },
+                Err(e) => { self.quest_message = format!("Failed to read {}: {e}", lang_file.display()); return; }
+            }
+        } else {
+            crate::util::snbt::SnbtValue::Compound(Vec::new())
+        };
+
+        let mut entries = match &root {
+            crate::util::snbt::SnbtValue::Compound(m) => m.clone(),
+            _ => { self.quest_message = "en_us.snbt root is not a compound/object; refusing to overwrite.".into(); return; }
+        };
+
+        let mut dupes: Vec<String> = Vec::new();
+        let mut to_set: Vec<(String, String)> = Vec::new();
+        let title_key = model::quest_title_key(&quest_id);
+        let subtitle_key = model::quest_subtitle_key(&quest_id);
+        let desc_key = model::quest_desc_key(&quest_id);
+
+        if !title.is_empty() { to_set.push((title_key.clone(), title.clone())); }
+        if !subtitle.is_empty() { to_set.push((subtitle_key.clone(), subtitle.clone())); }
+        if !desc.trim().is_empty() { to_set.push((desc_key.clone(), desc.clone())); }
+
+        // Also add chapter title key if chapter has a literal title and an id
+        if let Some(ch_id) = chapter_root.get_str("id") {
+            if let Some(ch_title) = chapter_root.get_str("title") {
+                if !ch_title.trim().is_empty() && !ch_title.trim().starts_with('{') {
+                    to_set.push((model::chapter_title_key(ch_id), ch_title.trim().to_string()));
+                }
+            }
+        }
+
+        for (k, _) in &to_set {
+            if entries.iter().any(|(ek, _)| ek == k) {
+                dupes.push(k.clone());
+            }
+        }
+        if !dupes.is_empty() && !self.allow_lang_key_overwrite {
+            dupes.sort();
+            dupes.dedup();
+            self.quest_message = format!("Duplicate lang key(s) exist (not written): {}. Enable 'Allow overwriting existing lang keys' to replace them.", dupes.join(", "));
+            return;
+        }
+
+        for (k, v) in &to_set {
+            if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek == k) {
+                existing.1 = crate::util::snbt::SnbtValue::String(v.clone());
+            } else {
+                entries.push((k.clone(), crate::util::snbt::SnbtValue::String(v.clone())));
+            }
+        }
+        // Keep stable-ish ordering: sort by key
+        entries.sort_by(|a,b| a.0.cmp(&b.0));
+        root = crate::util::snbt::SnbtValue::Compound(entries);
+
+        let text = crate::util::snbt::to_pretty_snbt(&root);
+        if let Err(e) = std::fs::write(&lang_file, text) {
+            self.quest_message = format!("Failed to write {}: {e}", lang_file.display());
+            return;
+        }
+
+        // Update quest/chapter fields to reference keys (so it works in lang-based packs)
+        if let Some(qf) = self.quest_files.get_mut(qf_idx) {
+            if let Some(quests_val) = qf.root.get_mut("quests") {
+                if let Some(list) = quests_val.as_list_mut() {
+                    if let Some(quest_mut) = list.get_mut(quest_idx) {
+                        if !title.is_empty() { quest_mut.set("title", crate::util::snbt::SnbtValue::String(title_key.clone())); }
+                        if !subtitle.is_empty() { quest_mut.set("subtitle", crate::util::snbt::SnbtValue::String(subtitle_key.clone())); }
+                        if !desc.trim().is_empty() {
+                            // keep as list of lines when multiline
+                            let lines: Vec<crate::util::snbt::SnbtValue> = desc.lines().map(|l| crate::util::snbt::SnbtValue::String(l.to_string())).collect();
+                            if lines.len() <= 1 {
+                                quest_mut.set("description", crate::util::snbt::SnbtValue::String(desc_key.clone()));
+                            } else {
+                                // store key as single string reference (common in some packs) for simplicity
+                                quest_mut.set("description", crate::util::snbt::SnbtValue::String(desc_key.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            // also set chapter title key if applied
+            if let Some(ch_id) = qf.root.get_str("id").map(|s| s.to_string()) {
+                if let Some(ch_title) = qf.root.get_str("title") {
+                    if !ch_title.trim().is_empty() && !ch_title.trim().starts_with('{') {
+                        let key = model::chapter_title_key(&ch_id);
+                        qf.root.set("title", crate::util::snbt::SnbtValue::String(key));
+                    }
+                }
+            }
+            qf.lang.insert(title_key.clone(), title.clone());
+            qf.lang.insert(subtitle_key.clone(), subtitle.clone());
+            if !desc.trim().is_empty() { qf.lang.insert(desc_key.clone(), desc.clone()); }
+        }
+
+        self.quest_editor_dirty = true;
+        self.reload_selected_quest_editor();
+        self.quest_editor_dirty = true;
+        self.quest_message = format!("Wrote lang entries to {} and set quest to use lang keys. Save the chapter file to persist key refs.", lang_file.display());
     }
 
     fn ui_quest_rewards_editor(&mut self, ui: &mut egui::Ui) {
