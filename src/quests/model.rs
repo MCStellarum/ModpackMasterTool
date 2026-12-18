@@ -43,26 +43,25 @@ impl QuestFile {
     }
 
     pub fn display_title(&self) -> String {
-        match &self.kind {
-            QuestFileKind::Chapter => {
-                let fname = self.file_name();
-                let title = self.resolved_title().unwrap_or_else(|| fname.clone());
-                if title == fname {
-                    fname
-                } else {
-                    format!("{}  ({})", fname, title)
-                }
-            }
-            QuestFileKind::RewardTable => {
-                let fname = self.file_name();
-                let title = self.resolved_title().unwrap_or_default();
-                if title.is_empty() { fname } else { format!("{}  ({})", fname, title) }
-            }
-            _ => self.file_name(),
-        }
+        // Prefer resolved/human title; fall back to filename.
+        self.resolved_title().unwrap_or_else(|| self.file_name())
     }
 
-    fn resolved_title(&self) -> Option<String> {
+    pub fn unresolved_name_hint(&self) -> String {
+        let mut parts = Vec::new();
+        let fname = self.file_name();
+        parts.push(format!("File: {}", fname));
+        if let Some(raw) = self.root.get_str("title") {
+            if !raw.trim().is_empty() { parts.push(format!("Raw title: {}", raw)); }
+        }
+        if let Some(id) = self.root.get_str("id") {
+            if !id.trim().is_empty() { parts.push(format!("ID: {}", id)); }
+        }
+        parts.join("
+")
+    }
+
+    pub fn resolved_title(&self) -> Option<String> {
         // 1) explicit title field
         if let Some(t) = self.root.get_str("title") {
             if let Some(resolved) = resolve_lang_key(t, &self.lang) {
@@ -106,6 +105,7 @@ pub struct QuestSummary {
     pub index: usize,
     pub id: String,
     pub title: String,
+    pub raw_title: String,
     pub subtitle: String,
     pub icon: String,
     pub x: f64,
@@ -136,7 +136,8 @@ pub fn summarize_quests_with_lang(chapter: &SnbtValue, lang: &std::collections::
             })
             .unwrap_or_else(|| {
                 if raw_title.is_empty() || raw_title.starts_with('{') {
-                    if id.is_empty() { "(untitled)".to_string() } else { format!("Quest {}", &id[..id.len().min(8)]) }
+                    // Prefer a human-readable fallback over showing raw ID as the main label.
+                    String::new()
                 } else {
                     clean_display_text(&raw_title)
                 }
@@ -154,7 +155,7 @@ pub fn summarize_quests_with_lang(chapter: &SnbtValue, lang: &std::collections::
             .unwrap_or_default();
         let task_count = q.get("tasks").and_then(|v| v.as_list()).map(|l| l.len()).unwrap_or(0);
         let reward_count = q.get("rewards").and_then(|v| v.as_list()).map(|l| l.len()).unwrap_or(0);
-        out.push(QuestSummary { index: i, id, title, subtitle, icon, x, y, shape, dependencies, task_count, reward_count });
+        out.push(QuestSummary { index: i, id, title, raw_title, subtitle, icon, x, y, shape, dependencies, task_count, reward_count });
     }
     out
 }

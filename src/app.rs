@@ -1319,7 +1319,12 @@ impl KubeQuestApp {
                     match kind {
                         QuestFileKind::Chapter => {
                             let selected_file = self.selected_quest_file == Some(*i);
-                            let header = format!("📘 {} ({} quests)", title, qcount);
+                            let (header, hover) = if let Some(qf) = self.quest_files.get(*i) {
+                                let hint = qf.unresolved_name_hint();
+                                (format!("📘 {} ({} quests)", title, qcount), hint)
+                            } else {
+                                (format!("📘 {} ({} quests)", title, qcount), String::new())
+                            };
                             let collapsing = egui::CollapsingHeader::new(header)
                                 .default_open(selected_file)
                                 .id_salt(("chapter_hdr", *i))
@@ -1335,10 +1340,21 @@ impl KubeQuestApp {
                                     if let Some(qf) = self.quest_files.get(*i) {
                                         let summaries = crate::quests::model::summarize_quests_with_lang(&qf.root, &qf.lang);
                                         for q in summaries {
-                                            let qname = if q.title.is_empty() { if q.id.is_empty() { format!("Quest #{}", q.index) } else { q.id.clone() } } else { q.title.clone() };
+                                            let qname = if q.title.is_empty() {
+                                                if !q.subtitle.is_empty() { q.subtitle.clone() }
+                                                else if !q.icon.is_empty() { q.icon.rsplit(':').next().unwrap_or("Quest").replace('_', " ") }
+                                                else { format!("Quest #{}", q.index + 1) }
+                                            } else { q.title.clone() };
                                             let qsel = self.selected_quest_file == Some(*i) && self.selected_quest == Some(q.index);
                                             let icon_prefix = if q.icon.is_empty() { "  • ".to_string() } else { "  ◆ ".to_string() };
-                                            if ui.selectable_label(qsel, format!("{}{}", icon_prefix, qname)).clicked() {
+                                            let resp = ui.selectable_label(qsel, format!("{}{}", icon_prefix, qname));
+                                            let hover = if q.raw_title.trim().is_empty() {
+                                                format!("ID: {}", q.id)
+                                            } else {
+                                                format!("ID: {}\nRaw title: {}", q.id, q.raw_title)
+                                            };
+                                            let resp = resp.on_hover_text(hover);
+                                            if resp.clicked() {
                                                 self.selected_quest_file = Some(*i);
                                                 self.selected_quest = Some(q.index);
                                                 self.selected_task = None;
@@ -1349,7 +1365,8 @@ impl KubeQuestApp {
                                         }
                                     }
                                 });
-                            if collapsing.header_response.clicked() && !selected_file {
+                            let hdr = collapsing.header_response.on_hover_text(if hover.is_empty() { "Chapter".to_string() } else { hover.clone() });
+                            if hdr.clicked() && !selected_file {
                                 // selecting chapter header also opens it
                                 self.selected_quest_file = Some(*i);
                                 self.selected_quest = None;
@@ -1484,21 +1501,28 @@ impl KubeQuestApp {
                     ui.label(egui::RichText::new("Quest list").small().weak());
                     egui::ScrollArea::vertical().auto_shrink([false,false]).id_salt("quest_list").max_height(ui.available_height().max(120.0)).show(ui, |ui| {
                         egui::Grid::new("quest_grid").striped(true).min_col_width(40.0).show(ui, |ui| {
-                            ui.strong("#"); ui.strong("ID"); ui.strong("Title"); ui.strong("Icon"); ui.strong("Pos"); ui.strong("Deps"); ui.strong("Tasks"); ui.strong("Rewards"); ui.end_row();
+                            ui.strong("#"); ui.strong("Title"); ui.strong("Icon"); ui.strong("Pos"); ui.strong("Deps"); ui.strong("Tasks"); ui.strong("Rewards"); ui.strong("ID"); ui.end_row();
                             for q in &summaries {
-                                let hay = format!("{} {} {} {}", q.id, q.title, q.subtitle, q.icon).to_lowercase();
+                                let hay = format!("{} {} {} {} {}", q.id, q.title, q.raw_title, q.subtitle, q.icon).to_lowercase();
                                 if !filter.is_empty() && !hay.contains(&filter) { continue; }
                                 let selected = self.selected_quest == Some(q.index);
                                 if ui.selectable_label(selected, q.index.to_string()).clicked() {
                                     clicked_quest = Some(q.index);
                                 }
-                                ui.monospace(&q.id);
-                                ui.label(if q.title.is_empty() { "(untitled)" } else { &q.title });
+                                let qname = if q.title.is_empty() {
+                                    if !q.subtitle.is_empty() { q.subtitle.clone() }
+                                    else if !q.icon.is_empty() { q.icon.rsplit(':').next().unwrap_or("Quest").replace('_', " ") }
+                                    else { format!("Quest #{}", q.index + 1) }
+                                } else { q.title.clone() };
+                                let title_resp = ui.label(qname);
+                                let hover = if q.raw_title.trim().is_empty() { format!("ID: {}", q.id) } else { format!("ID: {}\nRaw title: {}", q.id, q.raw_title) };
+                                title_resp.on_hover_text(hover);
                                 ui.label(if q.icon.is_empty() { "-" } else { &q.icon });
                                 ui.label(format!("{:.1}, {:.1}", q.x, q.y));
                                 ui.label(if q.dependencies.is_empty() { "-".into() } else { format!("{}", q.dependencies.len()) });
                                 ui.label(q.task_count.to_string());
                                 ui.label(q.reward_count.to_string());
+                                ui.monospace(&q.id);
                                 ui.end_row();
                             }
                         });
