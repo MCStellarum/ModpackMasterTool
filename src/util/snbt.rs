@@ -132,7 +132,8 @@ impl<'a> Parser<'a> {
         }
         let start = self.i;
         while let Some(b) = self.peek() {
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'+' {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'+' || b >= 0x80 {
+                // accept UTF-8 bytes in unquoted keys (some lang files contain accented chars)
                 self.i += 1;
             } else {
                 break;
@@ -190,7 +191,29 @@ impl<'a> Parser<'a> {
                         other => { out.push('\\'); out.push(other as char); }
                     }
                 }
-                _ => out.push(b as char),
+                b if b < 0x80 => out.push(b as char),
+                _ => {
+                    // UTF-8 multibyte sequence inside quoted string.
+                    let mut buf = vec![b];
+                    // determine expected length from lead byte
+                    let expected = if b & 0xE0 == 0xC0 { 2 }
+                        else if b & 0xF0 == 0xE0 { 3 }
+                        else if b & 0xF8 == 0xF0 { 4 }
+                        else { 1 };
+                    for _ in 1..expected {
+                        match self.peek() {
+                            Some(nb) if nb & 0xC0 == 0x80 => { buf.push(nb); self.i += 1; }
+                            _ => break,
+                        }
+                    }
+                    match String::from_utf8(buf.clone()) {
+                        Ok(s) => out.push_str(&s),
+                        Err(_) => {
+                            // fallback: keep bytes as latin1-ish chars to avoid hard fail
+                            for bb in buf { out.push(bb as char); }
+                        }
+                    }
+                }
             }
         }
         Err(anyhow!("unterminated string"))
@@ -223,12 +246,23 @@ impl<'a> Parser<'a> {
     fn parse_ident_or_string(&mut self) -> Result<SnbtValue> {
         let start = self.i;
         while let Some(b) = self.peek() {
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b':' || b == b'/' {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b':' || b == b'/' || b >= 0x80 {
                 self.i += 1;
             } else { break; }
         }
         if self.i == start {
-            return Err(anyhow!("unexpected char {:?} at {}", self.peek().map(|c| c as char), self.i));
+            // Be tolerant: consume one byte so we don't infinite-loop on malformed files.
+            let b = self.next().unwrap();
+            let mut buf = vec![b];
+            // try to consume a full UTF-8 sequence
+            if b >= 0x80 {
+                let expected = if b & 0xE0 == 0xC0 { 2 } else if b & 0xF0 == 0xE0 { 3 } else if b & 0xF8 == 0xF0 { 4 } else { 1 };
+                for _ in 1..expected {
+                    match self.peek() { Some(nb) if nb & 0xC0 == 0x80 => { buf.push(nb); self.i += 1; } _ => break }
+                }
+            }
+            let token = String::from_utf8_lossy(&buf).to_string();
+            return Ok(SnbtValue::String(token));
         }
         let token = String::from_utf8_lossy(&self.bytes[start..self.i]).to_string();
         match token.as_str() {
@@ -356,6 +390,12 @@ fn format_float(n: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn utf8_string() {
+        let v = parse("{ title: \"Mudas de Emergência\" }").unwrap();
+        assert_eq!(v.get_str("title"), Some("Mudas de Emergência"));
+    }
+
     #[test]
     fn round_trip_basic() {
         let input = "{\n\tid: \"test\"\n\tvalue: 1.5d\n\tflag: true\n}\n";

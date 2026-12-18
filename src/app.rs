@@ -20,6 +20,7 @@ enum Tab {
     Quests,
     Mods,
     Items,
+    PackTools,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +198,21 @@ pub struct KubeQuestApp {
     icon_loading_done: usize,
     is_loading_modpack: bool,
     selected_quest_image: Option<usize>,
+
+    // Pack tools (FancyMenu / Discord RPC / BisectHosting)
+    pack_tool_status: String,
+    sdrp_path: String,
+    sdrp_text: String,
+    sdrp_dirty: bool,
+    bhmenu_path: String,
+    bhmenu_partner_id: String,
+    bhmenu_pack_id: String,
+    bhmenu_raw_text: String,
+    bhmenu_dirty: bool,
+    fancymenu_files: Vec<PathBuf>,
+    selected_fancymenu_file: Option<usize>,
+    fancymenu_file_text: String,
+    fancymenu_file_dirty: bool,
 }
 
 
@@ -266,6 +282,20 @@ impl KubeQuestApp {
             icon_loading_done: 0,
             is_loading_modpack: false,
             selected_quest_image: None,
+
+            pack_tool_status: String::new(),
+            sdrp_path: String::new(),
+            sdrp_text: String::new(),
+            sdrp_dirty: false,
+            bhmenu_path: String::new(),
+            bhmenu_partner_id: String::new(),
+            bhmenu_pack_id: String::new(),
+            bhmenu_raw_text: String::new(),
+            bhmenu_dirty: false,
+            fancymenu_files: Vec::new(),
+            selected_fancymenu_file: None,
+            fancymenu_file_text: String::new(),
+            fancymenu_file_dirty: false,
         };
 
         app.refresh_scanned_instances();
@@ -329,6 +359,7 @@ impl KubeQuestApp {
                 self.app_state.last_modpack_path = mp.root.display().to_string();
             }
             let _ = self.app_state.save();
+            self.refresh_pack_tools(&mp);
             self.kickoff_icon_preload();
             Ok(())
         })();
@@ -650,6 +681,7 @@ impl eframe::App for KubeQuestApp {
                 ui.selectable_value(&mut self.tab, Tab::Quests, "FTBQuests");
                 ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
                 ui.selectable_value(&mut self.tab, Tab::Items, "Items / Groups");
+                ui.selectable_value(&mut self.tab, Tab::PackTools, "Pack Tools");
                 ui.separator();
                 ui.label("Modpack:");
                 ui.add(egui::TextEdit::singleline(&mut self.modpack_path_input).desired_width(360.0).hint_text("Path to Prism instance or minecraft folder"));
@@ -702,6 +734,7 @@ impl eframe::App for KubeQuestApp {
                 Tab::Quests => self.ui_quests(ui),
                 Tab::Mods => self.ui_mods(ui),
                 Tab::Items => self.ui_items(ui),
+                Tab::PackTools => self.ui_pack_tools(ui),
             }
         });
     }
@@ -2884,3 +2917,333 @@ fn make_hex_id() -> String {
 fn set_or_remove_str(v: &mut snbt::SnbtValue, key: &str, val: &str) {
     if val.trim().is_empty() { v.remove(key); } else { v.set(key, snbt::SnbtValue::String(val.to_string())); }
 }
+
+fn find_first_existing(base: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    for c in candidates {
+        let p = base.join(c);
+        if p.exists() { return Some(p); }
+    }
+    None
+}
+
+fn read_text_file(path: &Path) -> String {
+    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default()
+}
+
+fn upsert_toml_string(text: &str, key: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut found = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let is_key = trimmed.starts_with(&format!("{} =", key)) || trimmed.starts_with(&format!("{}=", key));
+        if is_key {
+            out.push_str(&format!("{} = \"{}\"\n", key, value.replace('\\', "\\\\").replace('"', "\\\"")));
+            found = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !found {
+        if !out.ends_with('\n') && !out.is_empty() { out.push('\n'); }
+        out.push_str(&format!("{} = \"{}\"\n", key, value.replace('\\', "\\\\").replace('"', "\\\"")));
+    }
+    out
+}
+
+fn extract_toml_string_value(text: &str, key: &str) -> String {
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(&format!("{} =", key)).or_else(|| t.strip_prefix(&format!("{}=", key))) {
+            let rest = rest.trim();
+            if let Some(v) = rest.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                return v.to_string();
+            }
+            return rest.trim_matches('"').to_string();
+        }
+    }
+    String::new()
+}
+
+impl KubeQuestApp {
+    fn refresh_pack_tools(&mut self, mp: &Modpack) {
+        let cfg = mp.config.clone().unwrap_or_else(|| mp.minecraft.join("config"));
+
+        // SDRP (Simple Discord Rich Presence)
+        let sdrp = find_first_existing(&cfg, &[
+            "sdrp-common.json5",
+            "sdrp-common.json",
+            "sdrp.json5",
+            "sdrp.json",
+            "sdrp-client.toml",
+            "sdrp-common.toml",
+        ]).unwrap_or_else(|| cfg.join("sdrp-common.json"));
+        self.sdrp_path = sdrp.display().to_string();
+        self.sdrp_text = if sdrp.exists() { read_text_file(&sdrp) } else { default_sdrp_config().to_string() };
+        self.sdrp_dirty = false;
+
+        // BisectHosting menu (bhmenu)
+        let bhmenu = find_first_existing(&cfg, &[
+            "bhmenu-client.toml",
+            "bhmenu-common.toml",
+            "bhmenu-client.properties",
+            "bhmenu/client.toml",
+            "bhmenu/bhmenu-client.toml",
+        ]).unwrap_or_else(|| cfg.join("bhmenu-client.toml"));
+        self.bhmenu_path = bhmenu.display().to_string();
+        self.bhmenu_raw_text = if bhmenu.exists() { read_text_file(&bhmenu) } else { default_bhmenu_config().to_string() };
+        let mut partner = extract_toml_string_value(&self.bhmenu_raw_text, "partner_id");
+        if partner.is_empty() { partner = extract_toml_string_value(&self.bhmenu_raw_text, "partnerId"); }
+        let mut pack = extract_toml_string_value(&self.bhmenu_raw_text, "pack_id");
+        if pack.is_empty() { pack = extract_toml_string_value(&self.bhmenu_raw_text, "packId"); }
+        self.bhmenu_partner_id = partner;
+        self.bhmenu_pack_id = pack;
+        self.bhmenu_dirty = false;
+
+        // FancyMenu files
+        self.fancymenu_files.clear();
+        self.selected_fancymenu_file = None;
+        self.fancymenu_file_text.clear();
+        self.fancymenu_file_dirty = false;
+        let fm = cfg.join("fancymenu");
+        if fm.exists() {
+            let mut files: Vec<PathBuf> = Vec::new();
+            for entry in walkdir::WalkDir::new(&fm).min_depth(1).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !p.is_file() { continue; }
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                if matches!(ext.as_str(), "txt" | "json" | "properties" | "toml" | "db" | "md") {
+                    files.push(p.to_path_buf());
+                }
+            }
+            files.sort();
+            self.fancymenu_files = files;
+            // prefer title_screen_layout.txt
+            if let Some((i, _)) = self.fancymenu_files.iter().enumerate().find(|(_,p)| p.to_string_lossy().to_lowercase().contains("title_screen_layout")) {
+                self.select_fancymenu_file(i);
+            }
+        }
+        self.pack_tool_status = "Pack tools loaded for current modpack.".into();
+    }
+
+    fn select_fancymenu_file(&mut self, idx: usize) {
+        if let Some(p) = self.fancymenu_files.get(idx) {
+            self.selected_fancymenu_file = Some(idx);
+            self.fancymenu_file_text = read_text_file(p);
+            self.fancymenu_file_dirty = false;
+        }
+    }
+
+    fn save_fancymenu_file(&mut self) {
+        let Some(idx) = self.selected_fancymenu_file else { self.pack_tool_status = "No FancyMenu file selected.".into(); return; };
+        let Some(p) = self.fancymenu_files.get(idx).cloned() else { return; };
+        match std::fs::write(&p, &self.fancymenu_file_text) {
+            Ok(_) => { self.fancymenu_file_dirty = false; self.pack_tool_status = format!("Saved {}", p.display()); }
+            Err(e) => { self.pack_tool_status = format!("Save failed: {e}"); }
+        }
+    }
+
+    fn save_sdrp(&mut self) {
+        let p = PathBuf::from(self.sdrp_path.trim());
+        if self.sdrp_path.trim().is_empty() { self.pack_tool_status = "SDRP path is empty.".into(); return; }
+        if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
+        match std::fs::write(&p, &self.sdrp_text) {
+            Ok(_) => { self.sdrp_dirty = false; self.pack_tool_status = format!("Saved SDRP config: {}", p.display()); }
+            Err(e) => { self.pack_tool_status = format!("Failed to save SDRP config: {e}"); }
+        }
+    }
+
+    fn save_bhmenu(&mut self) {
+        let p = PathBuf::from(self.bhmenu_path.trim());
+        if self.bhmenu_path.trim().is_empty() { self.pack_tool_status = "BHMenu path is empty.".into(); return; }
+        let mut text = self.bhmenu_raw_text.clone();
+        if text.trim().is_empty() { text = default_bhmenu_config().to_string(); }
+        // support both snake_case and camelCase key styles seen across versions
+        let has_partner_snake = text.contains("partner_id");
+        let has_partner_camel = text.contains("partnerId");
+        let has_pack_snake = text.contains("pack_id");
+        let has_pack_camel = text.contains("packId");
+        if has_partner_camel || (!has_partner_snake && !has_partner_camel) {
+            text = upsert_toml_string(&text, "partnerId", &self.bhmenu_partner_id);
+        }
+        if has_partner_snake {
+            text = upsert_toml_string(&text, "partner_id", &self.bhmenu_partner_id);
+        }
+        if has_pack_camel || (!has_pack_snake && !has_pack_camel) {
+            text = upsert_toml_string(&text, "pack_id", &self.bhmenu_pack_id);
+        }
+        if has_pack_snake {
+            text = upsert_toml_string(&text, "pack_id", &self.bhmenu_pack_id);
+        }
+        if has_pack_camel {
+            text = upsert_toml_string(&text, "packId", &self.bhmenu_pack_id);
+        }
+        // ensure both common keys exist when creating fresh file
+        if !text.contains("partner_id") && !text.contains("partnerId") {
+            text = upsert_toml_string(&text, "partner_id", &self.bhmenu_partner_id);
+        }
+        if !text.contains("pack_id") && !text.contains("packId") {
+            text = upsert_toml_string(&text, "pack_id", &self.bhmenu_pack_id);
+        }
+        self.bhmenu_raw_text = text.clone();
+        if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
+        match std::fs::write(&p, &text) {
+            Ok(_) => { self.bhmenu_dirty = false; self.pack_tool_status = format!("Saved BisectHosting menu config: {}", p.display()); }
+            Err(e) => { self.pack_tool_status = format!("Failed to save BHMenu config: {e}"); }
+        }
+    }
+
+    fn ui_pack_tools(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Pack Tools");
+        ui.small("Quick editors for FancyMenu, Simple Discord Rich Presence, and BisectHosting server integration.");
+        if !self.pack_tool_status.is_empty() {
+            ui.colored_label(egui::Color32::LIGHT_GREEN, &self.pack_tool_status);
+        }
+        ui.separator();
+
+        if self.modpack.is_none() {
+            ui.label("Load a modpack first (Dashboard tab).");
+            return;
+        }
+
+        egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
+            // BisectHosting
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("BisectHosting Server Integration (bhmenu)").strong());
+                ui.small("Edits partner_id / pack_id in bhmenu-client.toml. Pack ID can be blank.");
+                ui.horizontal(|ui| {
+                    ui.label("Config path:");
+                    ui.add(egui::TextEdit::singleline(&mut self.bhmenu_path).desired_width(520.0));
+                    if ui.button("Reload").clicked() {
+                        let p = PathBuf::from(self.bhmenu_path.trim());
+                        if p.exists() {
+                            self.bhmenu_raw_text = read_text_file(&p);
+                            self.bhmenu_partner_id = extract_toml_string_value(&self.bhmenu_raw_text, "partner_id").or_else_empty();
+                            self.bhmenu_pack_id = extract_toml_string_value(&self.bhmenu_raw_text, "pack_id").or_else_empty();
+                            self.bhmenu_dirty = false;
+                            self.pack_tool_status = format!("Reloaded {}", p.display());
+                        } else {
+                            self.pack_tool_status = format!("File not found (will be created on save): {}", p.display());
+                        }
+                    }
+                    if ui.button("Save").clicked() { self.save_bhmenu(); }
+                });
+                egui::Grid::new("bhmenu_fields").num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                    ui.label("Partner ID");
+                    if ui.text_edit_singleline(&mut self.bhmenu_partner_id).changed() { self.bhmenu_dirty = true; }
+                    ui.end_row();
+                    ui.label("Pack ID (optional)");
+                    if ui.text_edit_singleline(&mut self.bhmenu_pack_id).changed() { self.bhmenu_dirty = true; }
+                    ui.end_row();
+                });
+                if self.bhmenu_dirty { ui.colored_label(egui::Color32::YELLOW, "Unsaved changes"); }
+                ui.collapsing("Raw bhmenu config (advanced)", |ui| {
+                    egui::ScrollArea::vertical().max_height(180.0).id_salt("bhmenu_raw").show(ui, |ui| {
+                        let r = ui.add(egui::TextEdit::multiline(&mut self.bhmenu_raw_text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(10));
+                        if r.changed() { self.bhmenu_dirty = true; }
+                    });
+                    ui.small("Save will also upsert partner_id/pack_id from the fields above.");
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Simple Discord Rich Presence
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Simple Discord Rich Presence (SDRP)").strong());
+                ui.small("Edits the SDRP config (usually config/sdrp-common.json or .json5). Use the Discord Application ID from the Discord Developer Portal.");
+                ui.horizontal(|ui| {
+                    ui.label("Config path:");
+                    ui.add(egui::TextEdit::singleline(&mut self.sdrp_path).desired_width(520.0));
+                    if ui.button("Reload").clicked() {
+                        let p = PathBuf::from(self.sdrp_path.trim());
+                        if p.exists() { self.sdrp_text = read_text_file(&p); self.sdrp_dirty = false; self.pack_tool_status = format!("Reloaded {}", p.display()); }
+                        else { self.pack_tool_status = format!("File not found (will be created on save): {}", p.display()); }
+                    }
+                    if ui.button("Save").clicked() { self.save_sdrp(); }
+                    if ui.button("Load default template").clicked() { self.sdrp_text = default_sdrp_config().to_string(); self.sdrp_dirty = true; }
+                });
+                if self.sdrp_dirty { ui.colored_label(egui::Color32::YELLOW, "Unsaved changes"); }
+                egui::ScrollArea::vertical().max_height(260.0).id_salt("sdrp_text").show(ui, |ui| {
+                    let r = ui.add(egui::TextEdit::multiline(&mut self.sdrp_text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(14));
+                    if r.changed() { self.sdrp_dirty = true; }
+                });
+                ui.small("Tip: set clientId/application ID and your menu/dimension messages/images per the mod's config schema.");
+            });
+
+            ui.add_space(8.0);
+
+            // FancyMenu
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("FancyMenu (custom main menu)").strong());
+                ui.small("Quick access to config/fancymenu files (layouts, options, customizablemenus, custom GUIs, variables).");
+                let fm_dir = self.modpack.as_ref().map(|m| m.minecraft.join("config/fancymenu")).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label(format!("Folder: {}", fm_dir.display()));
+                    if ui.button("Open folder").clicked() { let _ = open::that(&fm_dir); }
+                    if ui.button("Refresh file list").clicked() {
+                        if let Some(mp) = self.modpack.clone() { self.refresh_pack_tools(&mp); }
+                    }
+                });
+                ui.separator();
+                egui::SidePanel::left("fm_files").resizable(true).default_width(260.0).width_range(80.0..=900.0).show_inside(ui, |ui| {
+                    ui.label("FancyMenu files");
+                    egui::ScrollArea::vertical().max_height(260.0).id_salt("fm_files_scroll").show(ui, |ui| {
+                        for i in 0..self.fancymenu_files.len() {
+                            let p = self.fancymenu_files[i].clone();
+                            let name = p.strip_prefix(&fm_dir).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                            let selected = self.selected_fancymenu_file == Some(i);
+                            if ui.selectable_label(selected, name).clicked() {
+                                self.select_fancymenu_file(i);
+                            }
+                        }
+                    });
+                });
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let sel_name = self.selected_fancymenu_file.and_then(|i| self.fancymenu_files.get(i)).map(|p| p.display().to_string()).unwrap_or_else(|| "(no file selected)".to_string());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(sel_name).small());
+                        if self.fancymenu_file_dirty { ui.colored_label(egui::Color32::YELLOW, "modified"); }
+                        if ui.button("Save file").clicked() { self.save_fancymenu_file(); }
+                        if ui.button("Reload file").clicked() {
+                            if let Some(i) = self.selected_fancymenu_file { self.select_fancymenu_file(i); self.pack_tool_status = "Reloaded FancyMenu file.".into(); }
+                        }
+                    });
+                    egui::ScrollArea::both().max_height(260.0).id_salt("fm_editor").show(ui, |ui| {
+                        let r = ui.add(egui::TextEdit::multiline(&mut self.fancymenu_file_text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(14).code_editor());
+                        if r.changed() { self.fancymenu_file_dirty = true; }
+                    });
+                });
+            });
+        });
+    }
+}
+
+trait OrElseEmpty {
+    fn or_else_empty(self) -> String;
+}
+impl OrElseEmpty for String {
+    fn or_else_empty(self) -> String { self }
+}
+
+fn default_bhmenu_config() -> &'static str {
+    r#"# BisectHosting Server Integration Mod config
+# partner_id = your BisectHosting partner id
+# pack_id = modpack id (can be blank)
+partner_id = ""
+pack_id = ""
+"#
+}
+
+fn default_sdrp_config() -> &'static str {
+    r#"{
+  "clientId": 0,
+  "enabled": true,
+  "screenEvent": true,
+  "clientJoinEvent": true,
+  "logState": false,
+  "buttons": []
+}
+"#
+}
+

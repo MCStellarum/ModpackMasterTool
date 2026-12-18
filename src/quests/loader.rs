@@ -100,12 +100,31 @@ fn detect_format(path: &Path) -> FileFormat {
 }
 
 fn load_one(path: &Path, kind: QuestFileKind, lang: &std::collections::HashMap<String, String>) -> Result<QuestFile> {
-    let text = std::fs::read_to_string(path)
+    let bytes = std::fs::read(path)
         .with_context(|| format!("reading {}", path.display()))?;
+    let text_raw = String::from_utf8_lossy(&bytes).to_string();
+    let text = text_raw.trim_start_matches('\u{feff}').trim().to_string();
+    if text.is_empty() {
+        // Some packs contain empty placeholder files; don't hard-fail the whole scan.
+        let root = SnbtValue::Compound(Vec::new());
+        return Ok(QuestFile { path: path.to_path_buf(), root, kind, format: detect_format(path), lang: lang.clone() });
+    }
     let format = detect_format(path);
     let mut root = match format {
-        FileFormat::Snbt => snbt::parse(&text)
-            .with_context(|| format!("parsing snbt {}", path.display()))?,
+        FileFormat::Snbt => {
+            snbt::parse(&text)
+                .or_else(|_| {
+                    // Common malformed case: duplicated leading '{' (seen in some lang files)
+                    if text.starts_with("{\n{") || text.starts_with("{\r\n{") || text.starts_with("{{") {
+                        let mut chars = text.chars();
+                        let _ = chars.next(); // drop one '{'
+                        let fixed = chars.as_str().to_string();
+                        return snbt::parse(&fixed);
+                    }
+                    Err(anyhow::anyhow!("parsing snbt {}", path.display()))
+                })
+                .with_context(|| format!("parsing snbt {}", path.display()))?
+        }
         FileFormat::Json => {
             let v: serde_json::Value = serde_json::from_str(&text)
                 .with_context(|| format!("parsing json {}", path.display()))?;
@@ -171,9 +190,22 @@ fn load_lang_map(dir: &Path) -> std::collections::HashMap<String, String> {
     });
 
     for path in files {
-        let text = match std::fs::read_to_string(&path) { Ok(t) => t, Err(_) => continue };
+        let bytes = match std::fs::read(&path) { Ok(t) => t, Err(_) => continue };
+        let text_raw = String::from_utf8_lossy(&bytes).to_string();
+        let text = text_raw.trim_start_matches('\u{feff}').trim().to_string();
+        if text.is_empty() { continue; }
         let value = match detect_format(&path) {
-            FileFormat::Snbt => snbt::parse(&text).ok(),
+            FileFormat::Snbt => {
+                snbt::parse(&text).ok().or_else(|| {
+                    // malformed duplicate leading brace seen in some translated lang files
+                    if text.starts_with("{\n{") || text.starts_with("{\r\n{") || text.starts_with("{{") {
+                        let mut chars = text.chars();
+                        let _ = chars.next();
+                        return snbt::parse(chars.as_str()).ok();
+                    }
+                    None
+                })
+            }
             FileFormat::Json => serde_json::from_str::<serde_json::Value>(&text).ok().map(json_to_snbt),
             FileFormat::Json5 => json5::from_str::<serde_json::Value>(&text).ok().map(json_to_snbt),
         };
