@@ -9,6 +9,24 @@ body:
     attributes:
       value: |
         Use this for ideas, workflow improvements, and feature requests.
+  - type: dropdown
+    id: reporter
+    attributes:
+      label: Submitted by
+      description: Who is submitting this issue?
+      options:
+        - Human
+        - Agent (on behalf of a human)
+    validations:
+      required: true
+  - type: input
+    id: agent_name
+    attributes:
+      label: Agent / operator (if applicable)
+      description: If an agent opened this, name the agent and/or the person it is acting for.
+      placeholder: "agent name / @person"
+    validations:
+      required: false
   - type: textarea
     id: problem
     attributes:
