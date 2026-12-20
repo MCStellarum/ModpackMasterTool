@@ -387,27 +387,365 @@ fn analyze_kube_script(text: &str) -> Vec<KubeDiag> {
     }
     let lower = text.to_lowercase();
     if !lower.contains("serverevents.recipes") && !lower.contains("serverevents.") && !lower.contains("startupjs") && !lower.contains("clientevents.") && !lower.contains("itemevents.") && !lower.contains("blockevents.") {
-        // only warn for .js files-like content
         if lower.contains("event.shaped") || lower.contains("event.shapeless") || lower.contains("event.smelting") {
             diags.push(KubeDiag { line: 1, level: "warn", message: "Recipe calls found but no ServerEvents.recipes(...) wrapper detected".into() });
         }
     }
     for (i, raw) in text.lines().enumerate() {
         let t = raw.trim();
-        if t.contains("event.shaped(") && !t.contains("//") && !t.contains("/*") {
-            // lightweight hint only
-        }
         if t.starts_with("event.") {
             diags.push(KubeDiag { line: i + 1, level: "warn", message: "Found 'event.' at top level; did you mean inside a ServerEvents callback?".into() });
-        }
-        if t.contains("minecraft:") && t.contains("\"") && !t.contains("'") && t.contains("event.") {
-            // not an error, just ignore
         }
     }
     if diags.is_empty() {
         diags.push(KubeDiag { line: 0, level: "ok", message: "No basic syntax issues found.".into() });
     }
     diags
+}
+
+#[derive(Debug, Clone)]
+struct KubeSnapshot {
+    script_text: String,
+    script_dirty: bool,
+    blocks: Vec<KubeBlock>,
+    selected_block: Option<usize>,
+    label: String,
+    ts: std::time::SystemTime,
+}
+
+#[derive(Debug, Clone)]
+struct ActionLogEntry {
+    ts: std::time::SystemTime,
+    message: String,
+}
+
+fn format_log_time(ts: std::time::SystemTime) -> String {
+    let dur = ts.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    // local-ish simple UTC formatting without extra deps
+    let s = secs % 86400;
+    let h = (s / 3600) as u32;
+    let m = ((s % 3600) / 60) as u32;
+    let sec = (s % 60) as u32;
+    format!("{:02}:{:02}:{:02} UTC", h, m, sec)
+}
+
+#[derive(Debug, Clone)]
+enum JsLit {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+    Null,
+    Array(Vec<JsLit>),
+    Object(Vec<(String, JsLit)>),
+    Ident(String),
+}
+
+fn parse_js_string_at(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.get(start)? as char;
+    if quote != '\'' && quote != '"' && quote != '`' { return None; }
+    let mut i = start + 1;
+    let mut out = String::new();
+    let mut esc = false;
+    while i < s.len() {
+        let ch = s[i..].chars().next()?;
+        i += ch.len_utf8();
+        if esc { out.push(ch); esc = false; continue; }
+        if ch == '\\' { esc = true; continue; }
+        if ch == quote { return Some((out, i)); }
+        out.push(ch);
+    }
+    None
+}
+
+fn skip_ws_comments(s: &str, mut i: usize) -> usize {
+    let b = s.as_bytes();
+    loop {
+        while i < b.len() && (b[i] as char).is_whitespace() { i += 1; }
+        if i + 1 < b.len() && b[i] == b'/' && b[i+1] == b'/' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i+1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i+1] == b'/') { i += 1; }
+            if i + 1 < b.len() { i += 2; }
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn parse_js_lit(s: &str, start: usize) -> Option<(JsLit, usize)> {
+    let i = skip_ws_comments(s, start);
+    let b = s.as_bytes();
+    let ch = *b.get(i)? as char;
+    if ch == '\'' || ch == '"' || ch == '`' {
+        let (v, j) = parse_js_string_at(s, i)?;
+        return Some((JsLit::Str(v), j));
+    }
+    if ch == '[' {
+        let mut j = i + 1;
+        let mut items = Vec::new();
+        loop {
+            j = skip_ws_comments(s, j);
+            if j >= b.len() { return Some((JsLit::Array(items), j)); }
+            if b[j] as char == ']' { return Some((JsLit::Array(items), j + 1)); }
+            let (v, nj) = parse_js_lit(s, j)?;
+            items.push(v);
+            j = skip_ws_comments(s, nj);
+            if j < b.len() && b[j] as char == ',' { j += 1; continue; }
+            if j < b.len() && b[j] as char == ']' { return Some((JsLit::Array(items), j + 1)); }
+        }
+    }
+    if ch == '{' {
+        let mut j = i + 1;
+        let mut map = Vec::new();
+        loop {
+            j = skip_ws_comments(s, j);
+            if j >= b.len() { return Some((JsLit::Object(map), j)); }
+            if b[j] as char == '}' { return Some((JsLit::Object(map), j + 1)); }
+            // key
+            let key: String;
+            let c = b[j] as char;
+            if c == '\'' || c == '"' || c == '`' {
+                let (k, nj) = parse_js_string_at(s, j)?; key = k; j = nj;
+            } else {
+                let startk = j;
+                while j < b.len() {
+                    let cc = b[j] as char;
+                    if cc.is_alphanumeric() || cc == '_' || cc == '$' || cc == '-' || cc == ':' { j += 1; } else { break; }
+                }
+                if j == startk { j += 1; continue; }
+                key = s[startk..j].to_string();
+            }
+            j = skip_ws_comments(s, j);
+            if j < b.len() && b[j] as char == ':' { j += 1; }
+            let (v, nj) = parse_js_lit(s, j)?;
+            map.push((key, v));
+            j = skip_ws_comments(s, nj);
+            if j < b.len() && b[j] as char == ',' { j += 1; continue; }
+            if j < b.len() && b[j] as char == '}' { return Some((JsLit::Object(map), j + 1)); }
+        }
+    }
+    if ch == '-' || ch.is_ascii_digit() {
+        let mut j = i;
+        if ch == '-' { j += 1; }
+        while j < b.len() {
+            let c = b[j] as char;
+            if c.is_ascii_digit() || c == '.' { j += 1; } else { break; }
+        }
+        if let Ok(n) = s[i..j].parse::<f64>() { return Some((JsLit::Num(n), j)); }
+    }
+    if s[i..].starts_with("true") { return Some((JsLit::Bool(true), i + 4)); }
+    if s[i..].starts_with("false") { return Some((JsLit::Bool(false), i + 5)); }
+    if s[i..].starts_with("null") { return Some((JsLit::Null, i + 4)); }
+    // identifier
+    if ch.is_alphabetic() || ch == '_' || ch == '$' {
+        let mut j = i + 1;
+        while j < b.len() {
+            let c = b[j] as char;
+            if c.is_alphanumeric() || c == '_' || c == '$' || c == '.' { j += 1; } else { break; }
+        }
+        return Some((JsLit::Ident(s[i..j].to_string()), j));
+    }
+    None
+}
+
+fn js_lit_to_string(v: &JsLit) -> Option<String> {
+    match v {
+        JsLit::Str(s) => Some(s.clone()),
+        JsLit::Ident(s) => Some(s.clone()),
+        JsLit::Num(n) => {
+            if (*n - n.round()).abs() < 0.000001 { Some(format!("{}", *n as i64)) } else { Some(n.to_string()) }
+        }
+        JsLit::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_js_args(args_src: &str) -> Vec<JsLit> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args_src.len() {
+        i = skip_ws_comments(args_src, i);
+        if i >= args_src.len() { break; }
+        if args_src.as_bytes()[i] as char == ',' { i += 1; continue; }
+        if let Some((v, j)) = parse_js_lit(args_src, i) {
+            out.push(v);
+            i = j;
+        } else {
+            i += args_src[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        }
+    }
+    out
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if *bytes.get(open_idx)? as char != '(' { return None; }
+    let mut depth = 0i32;
+    let mut i = open_idx;
+    let mut in_str: Option<char> = None;
+    let mut esc = false;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next()?;
+        let ch_len = ch.len_utf8();
+        if let Some(q) = in_str {
+            if esc { esc = false; i += ch_len; continue; }
+            if ch == '\\' { esc = true; i += ch_len; continue; }
+            if ch == q { in_str = None; }
+            i += ch_len; continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => in_str = Some(ch),
+            '(' => depth += 1,
+            ')' => { depth -= 1; if depth == 0 { return Some(i); } }
+            _ => {}
+        }
+        i += ch_len;
+    }
+    None
+}
+
+fn parse_recipe_blocks_from_script(text: &str) -> Vec<KubeBlock> {
+    let mut blocks = Vec::new();
+    // detect common event param names
+    let mut event_names: Vec<String> = vec!["event".into(), "e".into(), "allthemods".into()];
+    // very light detection: ServerEvents.recipes(name => ...)
+    let lower = text.to_lowercase();
+    if let Some(pos) = lower.find("serverevents.recipes") {
+        let after = &text[pos..];
+        if let Some(lp) = after.find('(') {
+            let inside = &after[lp+1..];
+            let trimmed = inside.trim_start();
+            let mut name = String::new();
+            for ch in trimmed.chars() {
+                if ch.is_alphabetic() || ch == '_' || ch == '$' || (!name.is_empty() && ch.is_ascii_digit()) { name.push(ch); }
+                else { break; }
+            }
+            if !name.is_empty() && !event_names.contains(&name) {
+                event_names.insert(0, name);
+            }
+        }
+    }
+
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        if !(ch.is_alphabetic() || ch == '_' || ch == '$') { i += ch.len_utf8(); continue; }
+        let start = i;
+        i += ch.len_utf8();
+        while i < bytes.len() {
+            let c = text[i..].chars().next().unwrap_or('\0');
+            if c.is_alphanumeric() || c == '_' || c == '$' || c == '.' { i += c.len_utf8(); } else { break; }
+        }
+        let ident = &text[start..i];
+        // match eventName.method( or name.recipes.<type>(...)
+        let mut matched_method: Option<String> = None;
+        for en in &event_names {
+            let prefix = format!("{}.", en);
+            if ident.starts_with(&prefix) {
+                let m = &ident[prefix.len()..];
+                // support recipes.gtceu.foo.bar not parsed as known simple; but handle direct methods
+                matched_method = Some(m.to_string());
+                break;
+            }
+        }
+        let Some(method) = matched_method else { continue; };
+        let j = skip_ws_comments(text, i);
+        if j >= bytes.len() || bytes[j] as char != '(' { continue; }
+        let Some(end_paren) = find_matching_paren(text, j) else { continue; };
+        let args_src = &text[j+1..end_paren];
+        let args = parse_js_args(args_src);
+
+        let block = match method.as_str() {
+            "shaped" => {
+                let output = args.get(0).and_then(js_lit_to_string).unwrap_or_default();
+                let mut pattern = [String::new(), String::new(), String::new()];
+                if let Some(JsLit::Array(arr)) = args.get(1) {
+                    for (idx, v) in arr.iter().take(3).enumerate() { pattern[idx] = js_lit_to_string(v).unwrap_or_default(); }
+                }
+                let mut keys: Vec<String> = Vec::new();
+                if let Some(JsLit::Object(map)) = args.get(2) {
+                    for (k,v) in map { if let Some(vs) = js_lit_to_string(v) { keys.push(format!("{}={}", k, vs)); } }
+                }
+                Some(KubeBlock { kind: KubeBlockKind::Shaped, output, input: String::new(), input2: String::new(), pattern, keys: keys.join(","), custom: String::new() })
+            }
+            "shapeless" => {
+                let output = args.get(0).and_then(js_lit_to_string).unwrap_or_default();
+                let mut inputs: Vec<String> = Vec::new();
+                if let Some(JsLit::Array(arr)) = args.get(1) {
+                    for v in arr { if let Some(s) = js_lit_to_string(v) { inputs.push(s); } }
+                }
+                Some(KubeBlock { kind: KubeBlockKind::Shapeless, output, input: inputs.join(","), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() })
+            }
+            "smelting" => Some(KubeBlock { kind: KubeBlockKind::Smelting, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
+            "blasting" => Some(KubeBlock { kind: KubeBlockKind::Blasting, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
+            "smoking" => Some(KubeBlock { kind: KubeBlockKind::Smoking, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
+            "campfireCooking" | "campfire_cooking" => Some(KubeBlock { kind: KubeBlockKind::CampfireCooking, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
+            "stonecutting" => Some(KubeBlock { kind: KubeBlockKind::Stonecutting, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
+            "smithing" => {
+                let output = args.get(0).and_then(js_lit_to_string).unwrap_or_default();
+                let template = args.get(1).and_then(js_lit_to_string).unwrap_or_default();
+                let base = args.get(2).and_then(js_lit_to_string).unwrap_or_default();
+                let addition = args.get(3).and_then(js_lit_to_string).unwrap_or_default();
+                let input2 = [base, addition].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",");
+                Some(KubeBlock { kind: KubeBlockKind::SmithingTransform, output, input: template, input2, pattern: Default::default(), keys: String::new(), custom: String::new() })
+            }
+            "remove" => {
+                // event.remove({output:'x'}) or {id:'x'} or {mod:'x'} or {input:'x'}
+                if let Some(JsLit::Object(map)) = args.get(0) {
+                    let get = |name: &str| map.iter().find(|(k,_)| k == name).and_then(|(_,v)| js_lit_to_string(v));
+                    if let Some(v) = get("output") { Some(KubeBlock { kind: KubeBlockKind::RemoveOutput, output: v, input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }) }
+                    else if let Some(v) = get("input") { Some(KubeBlock { kind: KubeBlockKind::RemoveInput, output: String::new(), input: v, input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }) }
+                    else if let Some(v) = get("mod") { Some(KubeBlock { kind: KubeBlockKind::RemoveMod, output: String::new(), input: v, input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }) }
+                    else { Some(KubeBlock { kind: KubeBlockKind::Custom, output: String::new(), input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: format!("  {}.remove({})", event_names.get(0).cloned().unwrap_or_else(|| "event".into()), args_src.trim()) }) }
+                } else {
+                    Some(KubeBlock { kind: KubeBlockKind::Custom, output: String::new(), input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: format!("  {}.remove({})", event_names.get(0).cloned().unwrap_or_else(|| "event".into()), args_src.trim()) })
+                }
+            }
+            "replaceInput" => {
+                // common: event.replaceInput({input:'old'}, 'old', 'new') OR ({}, 'old','new')
+                let old = args.get(1).and_then(js_lit_to_string).or_else(|| args.get(0).and_then(|v| if let JsLit::Object(m)=v { m.iter().find(|(k,_)|k=="input").and_then(|(_,v)|js_lit_to_string(v)) } else { None })).unwrap_or_default();
+                let newv = args.get(2).and_then(js_lit_to_string).unwrap_or_default();
+                Some(KubeBlock { kind: KubeBlockKind::ReplaceInput, output: newv, input: old, input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() })
+            }
+            "replaceOutput" => {
+                let old = args.get(1).and_then(js_lit_to_string).or_else(|| args.get(0).and_then(|v| if let JsLit::Object(m)=v { m.iter().find(|(k,_)|k=="output").and_then(|(_,v)|js_lit_to_string(v)) } else { None })).unwrap_or_default();
+                let newv = args.get(2).and_then(js_lit_to_string).unwrap_or_default();
+                Some(KubeBlock { kind: KubeBlockKind::ReplaceOutput, output: newv, input: old, input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() })
+            }
+            _ => {
+                // skip internal/non-recipe chains by default; capture obvious recipe-like calls as custom
+                let m = method.as_str();
+                let recipe_like = m.contains("recipes.") || m.ends_with("shaped") || m.ends_with("shapeless") || m.ends_with("smelting") || m.contains("cutting") || m.contains("press") || m.contains("mix") || m.contains("crush") || m.contains("milling");
+                if recipe_like || m == "custom" || m == "recipetype" {
+                    let mut call = format!("  {}.{}({})", event_names.get(0).cloned().unwrap_or_else(|| "event".into()), m, args_src.trim());
+                    // keep any chained .id(...) that immediately follows
+                    let tail = &text[end_paren+1..];
+                    let tail_trim = tail.trim_start();
+                    if tail_trim.starts_with(".id(") {
+                        if let Some(lp) = tail.find('(') {
+                            let abs_lp = end_paren + 1 + lp;
+                            if let Some(ep) = find_matching_paren(text, abs_lp) {
+                                call.push_str(&text[end_paren+1..=ep]);
+                            }
+                        }
+                    }
+                    Some(KubeBlock { kind: KubeBlockKind::Custom, output: String::new(), input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: call })
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(b) = block { blocks.push(b); }
+        i = end_paren + 1;
+    }
+    blocks
 }
 
 fn kubejs_syntax_layouter(ui: &egui::Ui, text: &str, _wrap_width: f32) -> std::sync::Arc<egui::Galley> {
@@ -514,6 +852,15 @@ pub struct PackBenchApp {
     kube_builder_blocks: Vec<KubeBlock>,
     kube_selected_block: Option<usize>,
     kube_builder_output: String,
+    kube_undo: Vec<KubeSnapshot>,
+    kube_redo: Vec<KubeSnapshot>,
+    kube_action_log: Vec<ActionLogEntry>,
+    kube_history_limit: usize,
+    kube_log_retention_minutes: u64,
+    kube_last_edit_at: Option<std::time::Instant>,
+    kube_pending_snapshot_label: Option<String>,
+    kube_last_snapshot_text: String,
+    kube_last_snapshot_blocks: String,
 
     // Quests
     quest_files: Vec<QuestFile>,
@@ -608,6 +955,15 @@ impl PackBenchApp {
             kube_builder_blocks: default_kube_builder_blocks(),
             kube_selected_block: None,
             kube_builder_output: String::new(),
+            kube_undo: Vec::new(),
+            kube_redo: Vec::new(),
+            kube_action_log: Vec::new(),
+            kube_history_limit: 100,
+            kube_log_retention_minutes: 120,
+            kube_last_edit_at: None,
+            kube_pending_snapshot_label: None,
+            kube_last_snapshot_text: String::new(),
+            kube_last_snapshot_blocks: String::new(),
             quest_files: Vec::new(),
             selected_quest_file: None,
             selected_quest: None,
@@ -1442,8 +1798,17 @@ impl PackBenchApp {
                 match std::fs::read_to_string(&s.path) {
                     Ok(text) => {
                         self.selected_script = Some(i);
-                        self.script_text = text;
+                        self.script_text = text.clone();
                         self.script_dirty = false;
+                        self.kube_builder_blocks = parse_recipe_blocks_from_script(&text);
+                        self.kube_selected_block = None;
+                        self.kube_undo.clear();
+                        self.kube_redo.clear();
+                        self.kube_last_snapshot_text = self.script_text.clone();
+                        self.kube_last_snapshot_blocks = format!("{:?}", self.kube_builder_blocks);
+                        self.kube_pending_snapshot_label = None;
+                        self.kube_last_edit_at = None;
+                        self.kube_log(format!("Opened script {} ({} recipe blocks parsed)", s.rel, self.kube_builder_blocks.len()));
                         self.status = format!("Opened {}", s.rel);
                     }
                     Err(e) => {
@@ -1461,16 +1826,32 @@ impl PackBenchApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&selected_name).strong());
                 if self.script_dirty { ui.colored_label(egui::Color32::YELLOW, "modified"); }
+                if ui.button("Undo").clicked() { self.kube_undo_action(); }
+                if ui.button("Redo").clicked() { self.kube_redo_action(); }
                 if ui.button("Save").clicked() { self.save_current_script(); }
                 if ui.button("Reload from disk").clicked() {
                     if let Some(i) = self.selected_script {
                         if let Some(s) = proj.scripts.get(i) {
                             if let Ok(text) = std::fs::read_to_string(&s.path) {
-                                self.script_text = text;
+                                self.kube_push_undo("Before reload from disk");
+                                self.script_text = text.clone();
                                 self.script_dirty = false;
+                                self.kube_builder_blocks = parse_recipe_blocks_from_script(&text);
+                                self.kube_selected_block = None;
+                                self.kube_sync_snapshot_baseline();
+                                self.kube_log(format!("Reloaded {} from disk ({} recipe blocks parsed)", s.rel, self.kube_builder_blocks.len()));
+                                self.status = format!("Reloaded {}", s.rel);
                             }
                         }
                     }
+                }
+                if ui.button("Parse script -> builder").clicked() {
+                    self.kube_push_undo("Parse script into builder");
+                    self.kube_builder_blocks = parse_recipe_blocks_from_script(&self.script_text);
+                    self.kube_selected_block = None;
+                    self.kube_sync_snapshot_baseline();
+                    self.kube_log(format!("Parsed script into {} recipe blocks", self.kube_builder_blocks.len()));
+                    self.status = format!("Parsed {} recipe block(s) from script.", self.kube_builder_blocks.len());
                 }
                 if ui.button("Open folder").clicked() {
                     if let Some(i) = self.selected_script {
@@ -1494,6 +1875,8 @@ impl PackBenchApp {
             } else {
                 self.ui_kubejs_builder(ui);
             }
+
+            self.kube_history_panel(ui);
         });
     }
 
@@ -1506,6 +1889,15 @@ impl PackBenchApp {
             if ui.button("Smelting").clicked() { self.insert_snippet(SNIPPET_SMELTING); }
             if ui.button("Remove").clicked() { self.insert_snippet(SNIPPET_REMOVE); }
             if ui.button("Startup item").clicked() { self.insert_snippet(SNIPPET_STARTUP_ITEM); }
+            ui.separator();
+            if ui.button("Parse script -> builder").clicked() {
+                self.kube_push_undo("Parse script into builder");
+                self.kube_builder_blocks = parse_recipe_blocks_from_script(&self.script_text);
+                self.kube_selected_block = None;
+                self.kube_sync_snapshot_baseline();
+                self.kube_log(format!("Parsed script into {} recipe blocks", self.kube_builder_blocks.len()));
+                self.status = format!("Parsed {} recipe block(s) from script.", self.kube_builder_blocks.len());
+            }
         });
         ui.separator();
 
@@ -1542,7 +1934,14 @@ impl PackBenchApp {
                         .desired_rows(24)
                         .layouter(&mut layouter)
                 );
-                if response.changed() { self.script_dirty = true; }
+                if response.changed() {
+                    if self.kube_last_edit_at.map(|t| t.elapsed() > std::time::Duration::from_secs(2)).unwrap_or(true) {
+                        self.kube_push_undo("Edit script text");
+                    } else {
+                        self.kube_last_edit_at = Some(std::time::Instant::now());
+                    }
+                    self.script_dirty = true;
+                }
             });
         });
 
@@ -1593,6 +1992,7 @@ impl PackBenchApp {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Generate script").clicked() {
                 self.kube_builder_output = generate_kube_script(&self.kube_builder_blocks);
+                self.kube_log(format!("Generated script preview from {} builder block(s)", self.kube_builder_blocks.len()));
                 self.status = "Generated KubeJS script from builder blocks.".into();
             }
             if ui.button("Insert into editor").clicked() {
@@ -1601,21 +2001,35 @@ impl PackBenchApp {
                 self.status = "Inserted generated builder script into code editor.".into();
             }
             if ui.button("Replace editor with generated").clicked() {
+                self.kube_push_undo("Replace editor with generated builder script");
                 let out = generate_kube_script(&self.kube_builder_blocks);
                 self.script_text = out;
                 self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                self.kube_log("Replaced editor content with generated builder script");
                 self.status = "Replaced editor content with generated builder script.".into();
             }
             if ui.button("Copy generated").clicked() {
                 let out = generate_kube_script(&self.kube_builder_blocks);
                 ui.ctx().copy_text(out);
+                self.kube_log("Copied generated KubeJS script");
                 self.status = "Copied generated KubeJS script.".into();
             }
-            if ui.button("Clear blocks").clicked() { self.kube_builder_blocks.clear(); self.kube_selected_block = None; }
+            if ui.button("Clear blocks").clicked() {
+                if !self.kube_builder_blocks.is_empty() {
+                    self.kube_push_undo("Clear builder blocks");
+                    self.kube_builder_blocks.clear();
+                    self.kube_selected_block = None;
+                    self.kube_log("Cleared builder blocks");
+                }
+            }
         });
 
         if let Some(kind) = add_kind {
-            self.kube_builder_blocks.push(KubeBlock::new(kind));
+            self.kube_push_undo(format!("Add {} block", kind.label()));
+            self.kube_builder_blocks.push(KubeBlock::new(kind.clone()));
+            self.kube_selected_block = Some(self.kube_builder_blocks.len().saturating_sub(1));
+            self.kube_log(format!("Added recipe block: {}", kind.label()));
         }
 
         ui.separator();
@@ -1813,19 +2227,23 @@ impl PackBenchApp {
             if let Some(kind) = ui.ctx().memory(|m| m.data.get_temp::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"))) {
                 let idx = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_palette_drop_index"))).unwrap_or(self.kube_builder_blocks.len());
                 let idx = idx.min(self.kube_builder_blocks.len());
-                self.kube_builder_blocks.insert(idx, KubeBlock::new(kind));
+                self.kube_push_undo(format!("Drop {} block", kind.label()));
+                self.kube_builder_blocks.insert(idx, KubeBlock::new(kind.clone()));
                 self.kube_selected_block = Some(idx);
+                self.kube_log(format!("Dropped recipe block: {}", kind.label()));
                 self.status = "Added recipe block from palette.".into();
             }
             if let Some(from) = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_from"))) {
                 if let Some(to) = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_to"))) {
                     if from != to && from < self.kube_builder_blocks.len() {
+                        self.kube_push_undo("Reorder recipe block");
                         let block = self.kube_builder_blocks.remove(from);
                         let mut insert_at = to.min(self.kube_builder_blocks.len());
                         if from < insert_at && insert_at > 0 { insert_at -= 1; }
                         let insert_at = insert_at.min(self.kube_builder_blocks.len());
                         self.kube_builder_blocks.insert(insert_at, block);
                         self.kube_selected_block = Some(insert_at);
+                        self.kube_log("Reordered recipe block by drag");
                     }
                 }
             }
@@ -1844,20 +2262,187 @@ impl PackBenchApp {
             }
         }
 
-        if let Some(idx) = move_up { if idx > 0 && idx < self.kube_builder_blocks.len() { self.kube_builder_blocks.swap(idx, idx-1); self.kube_selected_block = Some(idx-1); } }
-        if let Some(idx) = move_down { if idx + 1 < self.kube_builder_blocks.len() { self.kube_builder_blocks.swap(idx, idx+1); self.kube_selected_block = Some(idx+1); } }
-        if let Some(idx) = duplicate_idx { if idx < self.kube_builder_blocks.len() { let mut c = self.kube_builder_blocks[idx].clone(); if c.output.is_empty() { c.output = "copy".into(); } self.kube_builder_blocks.insert(idx+1, c); self.kube_selected_block = Some(idx+1); } }
-        if let Some(idx) = delete_idx { if idx < self.kube_builder_blocks.len() { self.kube_builder_blocks.remove(idx); self.kube_selected_block = None; } }
+        if let Some(idx) = move_up {
+            if idx > 0 && idx < self.kube_builder_blocks.len() {
+                self.kube_push_undo("Move recipe block up");
+                self.kube_builder_blocks.swap(idx, idx-1);
+                self.kube_selected_block = Some(idx-1);
+                self.kube_log("Moved recipe block up");
+            }
+        }
+        if let Some(idx) = move_down {
+            if idx + 1 < self.kube_builder_blocks.len() {
+                self.kube_push_undo("Move recipe block down");
+                self.kube_builder_blocks.swap(idx, idx+1);
+                self.kube_selected_block = Some(idx+1);
+                self.kube_log("Moved recipe block down");
+            }
+        }
+        if let Some(idx) = duplicate_idx {
+            if idx < self.kube_builder_blocks.len() {
+                self.kube_push_undo("Duplicate recipe block");
+                let mut c = self.kube_builder_blocks[idx].clone();
+                if c.output.is_empty() { c.output = "copy".into(); }
+                self.kube_builder_blocks.insert(idx+1, c);
+                self.kube_selected_block = Some(idx+1);
+                self.kube_log("Duplicated recipe block");
+            }
+        }
+        if let Some(idx) = delete_idx {
+            if idx < self.kube_builder_blocks.len() {
+                self.kube_push_undo("Delete recipe block");
+                self.kube_builder_blocks.remove(idx);
+                self.kube_selected_block = None;
+                self.kube_log("Deleted recipe block");
+            }
+        }
+    }
+
+    fn kube_log(&mut self, message: impl Into<String>) {
+        self.kube_action_log.push(ActionLogEntry { ts: std::time::SystemTime::now(), message: message.into() });
+        self.kube_prune_logs();
+    }
+
+    fn kube_prune_logs(&mut self) {
+        let keep = std::time::Duration::from_secs(self.kube_log_retention_minutes.saturating_mul(60));
+        let now = std::time::SystemTime::now();
+        self.kube_action_log.retain(|e| now.duration_since(e.ts).unwrap_or_default() <= keep);
+        if self.kube_action_log.len() > 2000 {
+            let drop = self.kube_action_log.len() - 2000;
+            self.kube_action_log.drain(0..drop);
+        }
+    }
+
+    fn kube_snapshot(&self, label: impl Into<String>) -> KubeSnapshot {
+        KubeSnapshot {
+            script_text: self.script_text.clone(),
+            script_dirty: self.script_dirty,
+            blocks: self.kube_builder_blocks.clone(),
+            selected_block: self.kube_selected_block,
+            label: label.into(),
+            ts: std::time::SystemTime::now(),
+        }
+    }
+
+    fn kube_sync_snapshot_baseline(&mut self) {
+        self.kube_last_snapshot_text = self.script_text.clone();
+        self.kube_last_snapshot_blocks = format!("{:?}", self.kube_builder_blocks);
+    }
+
+    fn kube_push_undo(&mut self, label: impl Into<String>) {
+        let snap = self.kube_snapshot(label);
+        self.kube_undo.push(snap);
+        if self.kube_history_limit > 0 && self.kube_undo.len() > self.kube_history_limit {
+            let drop = self.kube_undo.len() - self.kube_history_limit;
+            self.kube_undo.drain(0..drop);
+        }
+        self.kube_redo.clear();
+        self.kube_sync_snapshot_baseline();
+    }
+
+    fn kube_begin_edit(&mut self, label: impl Into<String>) {
+        let now = std::time::Instant::now();
+        let should_push = match self.kube_last_edit_at {
+            Some(last) => now.duration_since(last) > std::time::Duration::from_secs(2),
+            None => true,
+        };
+        if should_push {
+            self.kube_push_undo(label);
+        } else {
+            // keep baseline fresh so manual checks don't misfire
+        }
+        self.kube_last_edit_at = Some(now);
+    }
+
+    fn kube_apply_snapshot(&mut self, snap: KubeSnapshot) {
+        self.script_text = snap.script_text;
+        self.script_dirty = snap.script_dirty;
+        self.kube_builder_blocks = snap.blocks;
+        self.kube_selected_block = snap.selected_block;
+        self.kube_sync_snapshot_baseline();
+        self.kube_last_edit_at = None;
+    }
+
+    fn kube_undo_action(&mut self) {
+        if let Some(snap) = self.kube_undo.pop() {
+            let redo = self.kube_snapshot(format!("Redo: {}", snap.label));
+            self.kube_redo.push(redo);
+            let label = snap.label.clone();
+            self.kube_apply_snapshot(snap);
+            self.status = format!("Undid: {}", label);
+            self.kube_log(format!("Undo: {}", label));
+        } else {
+            self.status = "Nothing to undo.".into();
+        }
+    }
+
+    fn kube_redo_action(&mut self) {
+        if let Some(snap) = self.kube_redo.pop() {
+            let undo = self.kube_snapshot(format!("Undo: {}", snap.label));
+            self.kube_undo.push(undo);
+            let label = snap.label.clone();
+            self.kube_apply_snapshot(snap);
+            self.status = format!("Redid: {}", label);
+            self.kube_log(format!("Redo: {}", label));
+        } else {
+            self.status = "Nothing to redo.".into();
+        }
+    }
+
+    fn kube_history_limit_clamp(&mut self) {
+        if self.kube_history_limit < 10 { self.kube_history_limit = 10; }
+        if self.kube_history_limit > 1000 { self.kube_history_limit = 1000; }
+        if self.kube_undo.len() > self.kube_history_limit {
+            let drop = self.kube_undo.len() - self.kube_history_limit;
+            self.kube_undo.drain(0..drop);
+        }
     }
 
     fn insert_snippet(&mut self, snippet: &str) {
+        self.kube_push_undo("Insert snippet");
         if !self.script_text.is_empty() && !self.script_text.ends_with('\n') {
             self.script_text.push('\n');
         }
         self.script_text.push_str(snippet);
         if !self.script_text.ends_with('\n') { self.script_text.push('\n'); }
         self.script_dirty = true;
+        self.kube_log("Inserted snippet into script");
+        self.kube_sync_snapshot_baseline();
     }
+    fn kube_history_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("History / undo").strong());
+            ui.label(format!("Undo: {}  Redo: {}", self.kube_undo.len(), self.kube_redo.len()));
+            ui.label("Undo/redo limit:");
+            if ui.add(egui::DragValue::new(&mut self.kube_history_limit).range(10..=1000).speed(1)).changed() {
+                self.kube_history_limit_clamp();
+                self.kube_log(format!("Set undo/redo limit to {}", self.kube_history_limit));
+            }
+            ui.label("Log retention (minutes):");
+            let mut mins = self.kube_log_retention_minutes as i64;
+            if ui.add(egui::DragValue::new(&mut mins).range(5..=10080).speed(1)).changed() {
+                self.kube_log_retention_minutes = mins.max(5) as u64;
+                self.kube_prune_logs();
+            }
+            if ui.button("Prune logs now").clicked() { self.kube_prune_logs(); }
+            if ui.button("Clear logs").clicked() { self.kube_action_log.clear(); }
+        });
+        ui.small("Undo/redo covers script text + recipe builder blocks. Log retention only affects the visible action log.");
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("kube_action_log").max_height(140.0).stick_to_bottom(true).show(ui, |ui| {
+                if self.kube_action_log.is_empty() {
+                    ui.small("No actions yet.");
+                } else {
+                    for entry in self.kube_action_log.iter().rev().take(200) {
+                        ui.small(format!("{}  {}", format_log_time(entry.ts), entry.message));
+                    }
+                }
+            });
+        });
+    }
+
     fn ui_quests(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("FTBQuests Workspace");
