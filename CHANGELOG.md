@@ -1,8 +1,20 @@
 # Changelog
 
-## 2026-12-16
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Fixed
+
+- Fix default Modrinth App profile folder detection on Linux, Windows, and macOS, including Flatpak and XDG data-home locations; keep legacy `com.modrinth.theseus` paths as fallback.
+
+## [0.1.0-alpha.1] - 2026-12-20
 
 ### Added
+
 - `launch-linux.sh` for Linux/Arch: checks for `cargo`, warns on missing common GUI libraries, builds the release binary when needed, and runs it.
 - Instance library on the Dashboard: save named instances, bind folders to scan for instances, and add detected default folders for CurseForge, Prism/MultiMC, and Modrinth.
 - App state persistence in `~/.config/packbench/app_state.json` (legacy `~/.config/kubequest/` is also read if present), including the last opened modpack path and a "Resume last project on launch" option.
@@ -11,13 +23,25 @@
 - Quest icon rendering on map nodes. Icons resolve from asset roots first, then from textures extracted from mod jars into `~/.config/packbench/icon_cache/` (legacy `~/.config/kubequest/icon_cache/` supported) in the background.
 - Visual quest editor controls for common quest, task, and reward fields. Raw SNBT/JSON editing is behind a "Show code panel" toggle and is off by default.
 - Status bar loading indicators for modpack loading and background icon extraction progress.
+- Visual reward table editor for FTBQuests loot table files (`reward_table` / `reward_tables`), including table fields and loot entry management.
+- "Open file location" actions for KubeJS scripts, quest/reward-table files, and pack tool config files.
+- GitHub issue forms (bug report and suggestion) and issue labels for triage.
+- Reporter-type selection (Human / Agent on behalf of a human) on issue forms, with guidance for agent-submitted reports.
+- GitHub Actions release workflow for Linux and Windows alpha builds (AppImage, Linux tarball, Windows exe/zip).
 
 ### Changed
+
+- Rename the app/project to **PackBench** (package, binary, window title, launcher, and docs); keep legacy `kubequest` config and icon-cache paths readable.
 - FTBQuests loading/saving supports `.snbt`, `.json`, and `.json5` files, plus `lang` files in SNBT/JSON forms.
+- Load reward tables from both `reward_table/` and `reward_tables/`.
 - Quest sidebar groups quests under their chapter and selects the first chapter when a modpack is loaded.
 - Auto-layout places chapter quests on a grid centered around `0,0`.
 - Linux release builds enable eframe/winit `x11` and `wayland` features.
+- Refresh README with project documentation.
 
-### Notes
-- Icon textures that do not match a standard asset path may show a short fallback label on the map until/if a matching texture is found.
-- GUI behavior was not interactively smoke-tested in this session; `cargo build --release` completed on Arch Linux.
+### Removed
+
+- Remove the old tracked `KubeQuest.exe` binary from the repository.
+
+[Unreleased]: https://github.com/MCStellarum/PackBench/compare/v0.1.0-alpha.1...HEAD
+[0.1.0-alpha.1]: https://github.com/MCStellarum/PackBench/releases/tag/v0.1.0-alpha.1
