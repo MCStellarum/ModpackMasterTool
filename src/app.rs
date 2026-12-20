@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 fn open_file_location(path: &Path) {
@@ -861,6 +862,7 @@ pub struct PackBenchApp {
     kube_pending_snapshot_label: Option<String>,
     kube_last_snapshot_text: String,
     kube_last_snapshot_blocks: String,
+    ui: UiVisibility,
 
     // Quests
     quest_files: Vec<QuestFile>,
@@ -929,6 +931,56 @@ struct QuestMapImage {
     rotation: f64,
     order: i64,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiVisibility {
+    pub dashboard_summary: bool,
+    pub dashboard_instances: bool,
+    pub dashboard_defaults: bool,
+    pub dashboard_folders: bool,
+    pub dashboard_scanned: bool,
+    pub kube_browser: bool,
+    pub kube_editor: bool,
+    pub kube_builder: bool,
+    pub kube_checker: bool,
+    pub kube_history: bool,
+    pub quests_browser: bool,
+    pub quests_editor: bool,
+    pub quests_assets: bool,
+    pub mods_browser: bool,
+    pub mods_jars: bool,
+    pub items_browser: bool,
+    pub pack_bisect: bool,
+    pub pack_sdrp: bool,
+    pub pack_fancymenu: bool,
+}
+
+impl UiVisibility {
+    fn default_on() -> Self {
+        Self {
+            dashboard_summary: true,
+            dashboard_instances: true,
+            dashboard_defaults: true,
+            dashboard_folders: true,
+            dashboard_scanned: true,
+            kube_browser: true,
+            kube_editor: true,
+            kube_builder: true,
+            kube_checker: true,
+            kube_history: true,
+            quests_browser: true,
+            quests_editor: true,
+            quests_assets: true,
+            mods_browser: true,
+            mods_jars: true,
+            items_browser: true,
+            pack_bisect: true,
+            pack_sdrp: true,
+            pack_fancymenu: true,
+        }
+    }
+}
 impl PackBenchApp {
     pub fn new(_cc: &eframe::CreationContext<'_>, modpack_path: Option<PathBuf>) -> Self {
         let mut app = Self {
@@ -964,6 +1016,7 @@ impl PackBenchApp {
             kube_pending_snapshot_label: None,
             kube_last_snapshot_text: String::new(),
             kube_last_snapshot_blocks: String::new(),
+            ui: UiVisibility::default_on(),
             quest_files: Vec::new(),
             selected_quest_file: None,
             selected_quest: None,
@@ -1478,8 +1531,25 @@ impl PackBenchApp {
     }
 
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Modpack Workspace");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Modpack Workspace");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("dashboard_view")
+                    .selected_text("⚙ View")
+                    .show_ui(ui, |ui| {
+                        ui.checkbox(&mut self.ui.dashboard_summary, "Summary / quick cards");
+                        ui.checkbox(&mut self.ui.dashboard_instances, "Saved instances");
+                        ui.checkbox(&mut self.ui.dashboard_defaults, "Default launcher locations");
+                        ui.checkbox(&mut self.ui.dashboard_folders, "Bound folders");
+                        ui.checkbox(&mut self.ui.dashboard_scanned, "Instances found in folders");
+                        if ui.button("Show all").clicked() {
+                            self.ui = UiVisibility::default_on();
+                        }
+                    });
+            });
+        });
         ui.add_space(8.0);
+        if self.ui.dashboard_summary {
         if let Some(mp) = &self.modpack {
             ui.group(|ui| {
                 ui.label(mp.summary());
@@ -1540,7 +1610,9 @@ impl PackBenchApp {
             ui.label("Use the path box above, or pick a saved instance below.");
             ui.add_space(8.0);
         }
+        }
 
+        if self.ui.dashboard_instances {
         ui.heading("Instances");
         ui.label("Save a single instance, or bind a folder that contains many instances (Prism/launcher instances folder). Both work.");
         ui.add_space(6.0);
@@ -1565,6 +1637,7 @@ impl PackBenchApp {
             }
         });
 
+        if self.ui.dashboard_defaults {
         ui.collapsing("Default launcher locations (CurseForge / Prism / MultiMC / Modrinth)", |ui| {
             ui.small("Detected common defaults for this OS. Add one, or add all detected folders that exist.");
             let defaults = instances::default_instance_folders();
@@ -1617,111 +1690,129 @@ impl PackBenchApp {
                 };
             }
         });
+        }
 
         ui.label(egui::RichText::new(format!("Library file: {}", instances::config_location_label())).weak().small());
         ui.label(egui::RichText::new(format!("State file: {}", instances::state_location_label())).weak().small());
         ui.add_space(8.0);
 
-        ui.columns(2, |cols| {
-            cols[0].group(|ui| {
-                ui.label(egui::RichText::new("Saved instances").strong());
-                ui.small("Pinned instances for one-click open.");
+        let total_w = ui.available_width().max(400.0);
+        let left_w = (total_w * 0.5).clamp(220.0, total_w - 220.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Resize::default().id_salt("saved_instances_resize").default_width(left_w).default_height(260.0).min_width(120.0).min_height(80.0).max_width(total_w - 120.0).show(ui, |ui| {
+                    ui.group(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(egui::RichText::new("Saved instances").strong());
+                        ui.small("Pinned instances for one-click open.");
+                        ui.separator();
+                        if self.instance_library.saved.is_empty() {
+                            ui.label(egui::RichText::new("No saved instances yet.").weak());
+                        } else {
+                            let mut open_path: Option<String> = None;
+                            let mut remove_path: Option<String> = None;
+                            egui::ScrollArea::both().id_salt("saved_instances").auto_shrink([false, false]).show(ui, |ui| {
+                                for inst in &self.instance_library.saved {
+                                    ui.horizontal(|ui| {
+                                        let label = format!("{}  —  {}", inst.name, inst.path);
+                                        if ui.button("Open").clicked() {
+                                            open_path = Some(inst.path.clone());
+                                        }
+                                        if ui.small_button("Remove").clicked() {
+                                            remove_path = Some(inst.path.clone());
+                                        }
+                                        ui.label(label);
+                                    });
+                                }
+                            });
+                            if let Some(p) = open_path {
+                                self.open_instance_path(&p);
+                            }
+                            if let Some(p) = remove_path {
+                                self.instance_library.remove_saved(&p);
+                                self.persist_instance_library();
+                                self.status = "Removed saved instance.".into();
+                            }
+                        }
+                    });
+                });
+            });
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Resize::default().id_salt("instance_folders_resize").default_height(260.0).min_width(120.0).min_height(80.0).show(ui, |ui| {
+                    ui.group(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(egui::RichText::new("Instance folders").strong());
+                        ui.small("Folders scanned for instances (bind a whole launcher folder).");
+                        ui.separator();
+                        if self.instance_library.folders.is_empty() {
+                            ui.label(egui::RichText::new("No folders bound yet.").weak());
+                        } else {
+                            let mut remove_folder: Option<String> = None;
+                            egui::ScrollArea::both().id_salt("instance_folders").auto_shrink([false, false]).show(ui, |ui| {
+                                for folder in &self.instance_library.folders.clone() {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Remove").clicked() {
+                                            remove_folder = Some(folder.clone());
+                                        }
+                                        ui.label(folder);
+                                    });
+                                }
+                            });
+                            if let Some(f) = remove_folder {
+                                self.instance_library.remove_folder(&f);
+                                self.refresh_scanned_instances();
+                                self.persist_instance_library();
+                                self.status = "Removed folder.".into();
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        if self.ui.dashboard_scanned {
+        ui.add_space(8.0);
+        egui::Resize::default().id_salt("scanned_instances_resize").default_height(260.0).min_width(120.0).min_height(80.0).show(ui, |ui| {
+            ui.group(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(egui::RichText::new("Instances found in bound folders").strong());
+                ui.small("Click Open to load. Click Pin to also save it as a named instance.");
                 ui.separator();
-                if self.instance_library.saved.is_empty() {
-                    ui.label(egui::RichText::new("No saved instances yet.").weak());
+                if self.scanned_instances.is_empty() {
+                    ui.label(egui::RichText::new("No instances found. Add a folder that contains instance subfolders.").weak());
                 } else {
                     let mut open_path: Option<String> = None;
-                    let mut remove_path: Option<String> = None;
-                    egui::ScrollArea::vertical().id_salt("saved_instances").max_height(260.0).show(ui, |ui| {
-                        for inst in &self.instance_library.saved {
+                    let mut pin_inst: Option<SavedInstance> = None;
+                    egui::ScrollArea::both().id_salt("scanned_instances").auto_shrink([false, false]).show(ui, |ui| {
+                        for inst in &self.scanned_instances {
                             ui.horizontal(|ui| {
-                                let label = format!("{}  —  {}", inst.name, inst.path);
                                 if ui.button("Open").clicked() {
                                     open_path = Some(inst.path.clone());
                                 }
-                                if ui.small_button("Remove").clicked() {
-                                    remove_path = Some(inst.path.clone());
+                                if ui.small_button("Pin").clicked() {
+                                    pin_inst = Some(inst.clone());
                                 }
-                                ui.label(label);
+                                ui.label(format!("{}  —  {}", inst.name, inst.path));
                             });
                         }
                     });
                     if let Some(p) = open_path {
                         self.open_instance_path(&p);
                     }
-                    if let Some(p) = remove_path {
-                        self.instance_library.remove_saved(&p);
+                    if let Some(inst) = pin_inst {
+                        let added = self.instance_library.add_saved(inst.name.clone(), inst.path.clone());
                         self.persist_instance_library();
-                        self.status = "Removed saved instance.".into();
-                    }
-                }
-            });
-
-            cols[1].group(|ui| {
-                ui.label(egui::RichText::new("Instance folders").strong());
-                ui.small("Folders scanned for instances (bind a whole launcher folder).");
-                ui.separator();
-                if self.instance_library.folders.is_empty() {
-                    ui.label(egui::RichText::new("No folders bound yet.").weak());
-                } else {
-                    let mut remove_folder: Option<String> = None;
-                    egui::ScrollArea::vertical().id_salt("instance_folders").max_height(260.0).show(ui, |ui| {
-                        for folder in &self.instance_library.folders.clone() {
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Remove").clicked() {
-                                    remove_folder = Some(folder.clone());
-                                }
-                                ui.label(folder);
-                            });
-                        }
-                    });
-                    if let Some(f) = remove_folder {
-                        self.instance_library.remove_folder(&f);
-                        self.refresh_scanned_instances();
-                        self.persist_instance_library();
-                        self.status = "Removed folder.".into();
+                        self.status = if added {
+                            format!("Saved instance: {}", inst.name)
+                        } else {
+                            format!("Instance already saved: {}", inst.name)
+                        };
                     }
                 }
             });
         });
-
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("Instances found in bound folders").strong());
-            ui.small("Click Open to load. Click Pin to also save it as a named instance.");
-            ui.separator();
-            if self.scanned_instances.is_empty() {
-                ui.label(egui::RichText::new("No instances found. Add a folder that contains instance subfolders.").weak());
-            } else {
-                let mut open_path: Option<String> = None;
-                let mut pin_inst: Option<SavedInstance> = None;
-                egui::ScrollArea::vertical().id_salt("scanned_instances").max_height(260.0).show(ui, |ui| {
-                    for inst in &self.scanned_instances {
-                        ui.horizontal(|ui| {
-                            if ui.button("Open").clicked() {
-                                open_path = Some(inst.path.clone());
-                            }
-                            if ui.small_button("Pin").clicked() {
-                                pin_inst = Some(inst.clone());
-                            }
-                            ui.label(format!("{}  —  {}", inst.name, inst.path));
-                        });
-                    }
-                });
-                if let Some(p) = open_path {
-                    self.open_instance_path(&p);
-                }
-                if let Some(inst) = pin_inst {
-                    let added = self.instance_library.add_saved(inst.name.clone(), inst.path.clone());
-                    self.persist_instance_library();
-                    self.status = if added {
-                        format!("Pinned instance: {}", inst.name)
-                    } else {
-                        format!("Instance already saved: {}", inst.name)
-                    };
-                }
-            }
-        });
+        }
+        }
     }
 
     fn ui_kubejs(&mut self, ui: &mut egui::Ui) {
@@ -1734,6 +1825,16 @@ impl PackBenchApp {
             ui.separator();
             let label = if self.show_kubejs_code { "Show visual builder" } else { "Show code editor" };
             if ui.button(label).clicked() { self.show_kubejs_code = !self.show_kubejs_code; }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("kube_view").selected_text("⚙ View").show_ui(ui, |ui| {
+                    ui.checkbox(&mut self.ui.kube_browser, "Script browser");
+                    ui.checkbox(&mut self.ui.kube_editor, "Code editor");
+                    ui.checkbox(&mut self.ui.kube_builder, "Visual builder");
+                    ui.checkbox(&mut self.ui.kube_checker, "Diagnostics/checker");
+                    ui.checkbox(&mut self.ui.kube_history, "History / undo");
+                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
+                });
+            });
         });
         ui.separator();
 
@@ -1745,6 +1846,7 @@ impl PackBenchApp {
         let mut open_script: Option<usize> = None;
         let mut do_create_script = false;
 
+        if self.ui.kube_browser {
         egui::SidePanel::left("kubejs_list").resizable(true).default_width(300.0).width_range(60.0..=1600.0).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Filter:");
@@ -1789,6 +1891,7 @@ impl PackBenchApp {
                 }
             });
         });
+        }
 
         if do_create_script {
             self.create_new_script();
@@ -1871,12 +1974,22 @@ impl PackBenchApp {
             ui.separator();
 
             if self.show_kubejs_code {
-                self.ui_kubejs_code_editor(ui, &selected_name);
+                if self.ui.kube_editor {
+                    self.ui_kubejs_code_editor(ui, &selected_name);
+                } else {
+                    ui.label("Code editor hidden (enable in ⚙ View).");
+                }
             } else {
-                self.ui_kubejs_builder(ui);
+                if self.ui.kube_builder {
+                    self.ui_kubejs_builder(ui);
+                } else {
+                    ui.label("Visual builder hidden (enable in ⚙ View).");
+                }
             }
 
-            self.kube_history_panel(ui);
+            if self.ui.kube_history {
+                self.kube_history_panel(ui);
+            }
         });
     }
 
@@ -1945,6 +2058,7 @@ impl PackBenchApp {
             });
         });
 
+        if self.ui.kube_checker {
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Basic checker").strong());
         ui.small("Lightweight checks (brackets/strings/common KubeJS wrapper hints). Not a full JavaScript parser.");
@@ -1962,6 +2076,7 @@ impl PackBenchApp {
                 }
             });
         });
+        }
     }
 
     fn ui_kubejs_builder(&mut self, ui: &mut egui::Ui) {
@@ -2455,6 +2570,14 @@ impl PackBenchApp {
             let code_label = if self.show_code_editor { "Hide code panel" } else { "Show code panel" };
             if ui.button(code_label).clicked() { self.show_code_editor = !self.show_code_editor; }
             ui.checkbox(&mut self.show_quest_map, "Show map");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("quests_view").selected_text("⚙ View").show_ui(ui, |ui| {
+                    ui.checkbox(&mut self.ui.quests_browser, "Quest browser");
+                    ui.checkbox(&mut self.ui.quests_editor, "Editor/details panel");
+                    ui.checkbox(&mut self.ui.quests_assets, "Quest assets panel");
+                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
+                });
+            });
         });
         ui.separator();
 
@@ -3909,11 +4032,17 @@ impl PackBenchApp {
     }
 
     fn ui_items(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Items / Groups");
             let total_items: usize = self.mod_index.items_by_mod.values().map(|s| s.len()).sum();
-            ui.label(format!("{} items across {} namespaces/mod groups", total_items, self.mod_index.items_by_mod.len()));
+            ui.label(format!("{} mods/namespaces, {} item IDs discovered from kubejs assets/scripts", self.mod_index.mods.len(), total_items));
             ui.checkbox(&mut self.group_by_namespace, "Group by namespace");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("items_view").selected_text("⚙ View").show_ui(ui, |ui| {
+                    ui.checkbox(&mut self.ui.items_browser, "Items browser");
+                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
+                });
+            });
         });
         ui.separator();
 
@@ -4720,7 +4849,18 @@ impl PackBenchApp {
     }
 
     fn ui_pack_tools(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Pack Tools");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Pack Tools");
+            ui.label("FancyMenu, Simple Discord Rich Presence, BisectHosting");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("pack_tools_view").selected_text("⚙ View").show_ui(ui, |ui| {
+                    ui.checkbox(&mut self.ui.pack_bisect, "BisectHosting");
+                    ui.checkbox(&mut self.ui.pack_sdrp, "Simple Discord Rich Presence");
+                    ui.checkbox(&mut self.ui.pack_fancymenu, "FancyMenu");
+                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
+                });
+            });
+        });
         ui.small("Quick editors for FancyMenu, Simple Discord Rich Presence, and BisectHosting server integration.");
         if !self.pack_tool_status.is_empty() {
             ui.colored_label(egui::Color32::LIGHT_GREEN, &self.pack_tool_status);
@@ -4734,6 +4874,7 @@ impl PackBenchApp {
 
         egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
             // BisectHosting
+            if self.ui.pack_bisect {
             ui.group(|ui| {
                 ui.label(egui::RichText::new("BisectHosting Server Integration (bhmenu)").strong());
                 ui.small("Edits partner_id / pack_id in bhmenu-client.toml. Pack ID can be blank.");
@@ -4777,8 +4918,10 @@ impl PackBenchApp {
             });
 
             ui.add_space(8.0);
+            }
 
             // Simple Discord Rich Presence
+            if self.ui.pack_sdrp {
             ui.group(|ui| {
                 ui.label(egui::RichText::new("Simple Discord Rich Presence (SDRP)").strong());
                 ui.small("Edits the SDRP config (usually config/sdrp-common.json or .json5). Use the Discord Application ID from the Discord Developer Portal.");
@@ -4806,8 +4949,10 @@ impl PackBenchApp {
             });
 
             ui.add_space(8.0);
+            }
 
             // FancyMenu
+            if self.ui.pack_fancymenu {
             ui.group(|ui| {
                 ui.label(egui::RichText::new("FancyMenu (custom main menu)").strong());
                 ui.small("Quick access to config/fancymenu files (layouts, options, customizablemenus, custom GUIs, variables).");
@@ -4857,6 +5002,7 @@ impl PackBenchApp {
                     });
                 });
             });
+            }
         });
     }
 }
