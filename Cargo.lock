@@ -1793,27 +1793,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
-name = "kubequest"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "eframe",
- "egui",
- "egui_extras",
- "image",
- "indexmap",
- "json5",
- "open",
- "regex",
- "rfd",
- "serde",
- "serde_json",
- "walkdir",
- "zip",
-]
-
-[[package]]
 name = "kurbo"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2431,6 +2410,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "packbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "image",
+ "indexmap",
+ "json5",
+ "open",
+ "regex",
+ "rfd",
+ "serde",
+ "serde_json",
+ "walkdir",
+ "zip",
 ]
 
 [[package]]

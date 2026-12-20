@@ -1,5 +1,5 @@
 [package]
-name = "kubequest"
+name = "packbench"
 version = "0.1.0"
 edition = "2021"
 description = "Rust tool for building KubeJS scripts and FTBQuests for Minecraft modpacks"

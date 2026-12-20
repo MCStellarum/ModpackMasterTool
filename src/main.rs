@@ -10,7 +10,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "kubequest", version, about = "KubeJS + FTBQuests helper for Minecraft modpacks")]
+#[command(name = "packbench", version, about = "KubeJS + FTBQuests helper for Minecraft modpacks")]
 struct Args {
     /// Path to the modpack instance or minecraft folder
     #[arg(long)]
@@ -113,17 +113,17 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
             .with_min_inner_size([1000.0, 700.0])
-            .with_title("KubeQuest - KubeJS & FTBQuests Workbench"),
+            .with_title("PackBench - KubeJS & FTBQuests Workbench"),
         ..Default::default()
     };
 
     let modpack_path = args.modpack;
     eframe::run_native(
-        "KubeQuest",
+        "PackBench",
         native_options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(app::KubeQuestApp::new(cc, modpack_path)))
+            Ok(Box::new(app::PackBenchApp::new(cc, modpack_path)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;

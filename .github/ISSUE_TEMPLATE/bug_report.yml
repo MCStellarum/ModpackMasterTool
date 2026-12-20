@@ -32,7 +32,7 @@ body:
     id: area
     attributes:
       label: Area
-      description: Which part of KubeQuest is affected?
+      description: Which part of PackBench is affected?
       options:
         - KubeJS
         - FTBQuests

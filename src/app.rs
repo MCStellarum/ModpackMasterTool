@@ -158,10 +158,10 @@ fn generate_kube_script(blocks: &[KubeBlock]) -> String {
     if inner.trim().is_empty() {
         inner.push_str("  // Add recipe blocks from the builder on the left.\n");
     }
-    format!("// Generated/edited by KubeQuest visual builder\nServerEvents.recipes((event) => {{\n{}}});\n", inner)
+    format!("// Generated/edited by PackBench visual builder\nServerEvents.recipes((event) => {{\n{}}});\n", inner)
 }
 
-pub struct KubeQuestApp {
+pub struct PackBenchApp {
     tab: Tab,
     theme: ThemeMode,
     modpack_path_input: String,
@@ -254,7 +254,7 @@ struct QuestMapImage {
     rotation: f64,
     order: i64,
 }
-impl KubeQuestApp {
+impl PackBenchApp {
     pub fn new(_cc: &eframe::CreationContext<'_>, modpack_path: Option<PathBuf>) -> Self {
         let mut app = Self {
             tab: Tab::Dashboard,
@@ -696,13 +696,13 @@ impl KubeQuestApp {
     }
 }
 
-impl eframe::App for KubeQuestApp {
+impl eframe::App for PackBenchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.poll_icon_results(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.heading(egui::RichText::new("KubeQuest").strong());
+                ui.heading(egui::RichText::new("PackBench").strong());
                 ui.label(egui::RichText::new("KubeJS + FTBQuests Workbench").weak());
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Dashboard, "Dashboard");
@@ -769,13 +769,13 @@ impl eframe::App for KubeQuestApp {
     }
 }
 
-impl KubeQuestApp {
+impl PackBenchApp {
     fn apply_theme(&self, ctx: &egui::Context) {
         let mut visuals = match self.theme {
             ThemeMode::Dark => egui::Visuals::dark(),
             ThemeMode::Light => egui::Visuals::light(),
         };
-        // KubeQuest accent (emerald/teal) + readable contrast
+        // PackBench accent (emerald/teal) + readable contrast
         let accent = egui::Color32::from_rgb(72, 199, 142);
         let accent_soft = egui::Color32::from_rgb(46, 140, 102);
         visuals.selection.bg_fill = accent_soft;
@@ -3052,7 +3052,7 @@ fn resolve_item_icon_from_disk_cache(item: &str) -> Option<PathBuf> {
     None
 }
 
-impl KubeQuestApp {
+impl PackBenchApp {
     fn poll_icon_results(&mut self, ctx: &egui::Context) {
         let mut got_any = false;
         let mut done = false;
@@ -3375,7 +3375,12 @@ fn texture_ref_to_path(default_ns: &str, tex_ref: &str) -> String {
 fn dirs_icon_cache_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
-    Some(home.join(".config").join("kubequest").join("icon_cache"))
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let new = base.join("packbench").join("icon_cache");
+    let old = base.join("kubequest").join("icon_cache");
+    if new.exists() { Some(new) } else if old.exists() { Some(old) } else { Some(new) }
 }
 
 fn resolve_asset_path(asset_roots: &[PathBuf], asset: &str) -> Option<PathBuf> {
@@ -3466,7 +3471,7 @@ fn extract_toml_string_value(text: &str, key: &str) -> String {
     String::new()
 }
 
-impl KubeQuestApp {
+impl PackBenchApp {
     fn refresh_pack_tools(&mut self, mp: &Modpack) {
         let cfg = mp.config.clone().unwrap_or_else(|| mp.minecraft.join("config"));
 

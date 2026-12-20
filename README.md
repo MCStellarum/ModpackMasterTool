@@ -1,4 +1,4 @@
-# ModpackMasterTool (KubeQuest)
+# PackBench
 
 Desktop workbench for Minecraft modpack editing, focused on KubeJS scripts and FTBQuests data.
 
@@ -68,11 +68,11 @@ src/
 
 ## Local data
 
-KubeQuest stores local config/state in the platform config directory:
+PackBench stores local config/state in the platform config directory:
 
-- Linux: `~/.config/kubequest/` (`instances.json`, `app_state.json`, icon cache)
-- macOS: `~/Library/Application Support/KubeQuest/`
-- Windows: `%APPDATA%\KubeQuest\`
+- Linux: `~/.config/packbench/` (`instances.json`, `app_state.json`, icon cache)
+- macOS: `~/Library/Application Support/PackBench/`
+- Windows: `%APPDATA%\PackBench\`
 
 ## Notes
 

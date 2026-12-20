@@ -209,17 +209,32 @@ fn config_file() -> Option<PathBuf> {
 }
 
 fn config_dir() -> Option<PathBuf> {
+    let packbench = |base: PathBuf| base.join("PackBench");
+    let legacy = |base: PathBuf| base.join("KubeQuest");
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .map(|p| p.join("KubeQuest"))
+            .map(|base| {
+                let p = packbench(base.clone());
+                if p.exists() { p } else {
+                    let old = legacy(base);
+                    if old.exists() { old } else { p }
+                }
+            })
     }
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
             .map(PathBuf::from)
-            .map(|p| p.join("Library/Application Support/KubeQuest"))
+            .map(|home| {
+                let base = home.join("Library/Application Support");
+                let p = packbench(base.clone());
+                if p.exists() { p } else {
+                    let old = legacy(base);
+                    if old.exists() { old } else { p }
+                }
+            })
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -230,7 +245,13 @@ fn config_dir() -> Option<PathBuf> {
                     .map(PathBuf::from)
                     .map(|p| p.join(".config"))
             })
-            .map(|p| p.join("kubequest"))
+            .map(|base| {
+                let p = base.join("packbench");
+                if p.exists() { p } else {
+                    let old = base.join("kubequest");
+                    if old.exists() { old } else { p }
+                }
+            })
     }
 }
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Launch KubeQuest on Linux (tested target: Arch).
+# Launch PackBench on Linux (tested target: Arch).
 # Builds the release binary when missing or out of date, then runs it.
-# Any arguments are passed through to kubequest (see --help).
+# Any arguments are passed through to packbench (see --help).
 #
 # Script options (consumed by this wrapper):
 #   --rebuild      Force a release rebuild before launching
@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-BIN="$SCRIPT_DIR/target/release/kubequest"
+BIN="$SCRIPT_DIR/target/release/packbench"
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -71,7 +71,7 @@ else
 fi
 
 if [ "$needs_build" -eq 1 ]; then
-  echo "Building kubequest (release)..."
+  echo "Building packbench (release)..."
   cargo build --release
 fi
 

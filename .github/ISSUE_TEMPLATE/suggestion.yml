@@ -21,7 +21,7 @@ body:
     id: proposal
     attributes:
       label: Proposed change
-      description: What should KubeQuest do?
+      description: What should PackBench do?
       placeholder: Add...
     validations:
       required: true
