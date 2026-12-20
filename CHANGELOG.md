@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fix default Modrinth App profile folder detection on Linux, Windows, and macOS, including Flatpak and XDG data-home locations; keep legacy `com.modrinth.theseus` paths as fallback.
+- Add Linux CurseForge default instance path under `~/Documents/curseforge/minecraft/Instances` (user-home based, not hardcoded).
 
 ## [0.1.0-alpha.1] - 2026-12-20
 
