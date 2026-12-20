@@ -126,8 +126,10 @@ pub fn default_instance_folders() -> Vec<LauncherDefault> {
             push("MultiMC", h.join(".local/share/MultiMC/instances"));
 
             // Modrinth App (official / common names)
-            push("Modrinth App", h.join(".config/com.modrinth.theseus/profiles"));
+            push("Modrinth App", h.join(".local/share/ModrinthApp/profiles"));
+            push("Modrinth App (legacy)", h.join(".config/com.modrinth.theseus/profiles"));
             push("Modrinth App (Flatpak)", h.join(".var/app/com.modrinth.ModrinthApp/config/com.modrinth.theseus/profiles"));
+            push("Modrinth App (Flatpak)", h.join(".var/app/com.modrinth.ModrinthApp/data/ModrinthApp/profiles"));
 
             // CurseForge (Linux installs vary; include common locations)
             push("CurseForge", h.join(".config/curseforge/minecraft/Instances"));
@@ -139,9 +141,10 @@ pub fn default_instance_folders() -> Vec<LauncherDefault> {
             push("Prism Launcher", d.join("PrismLauncher/instances"));
             push("MultiMC", d.join("multimc/instances"));
             push("MultiMC", d.join("MultiMC/instances"));
+            push("Modrinth App", d.join("ModrinthApp/profiles"));
         }
         if let Some(c) = &config_home {
-            push("Modrinth App", c.join("com.modrinth.theseus/profiles"));
+            push("Modrinth App (legacy)", c.join("com.modrinth.theseus/profiles"));
         }
     }
 
@@ -150,7 +153,8 @@ pub fn default_instance_folders() -> Vec<LauncherDefault> {
         if let Some(h) = &home {
             push("Prism Launcher", h.join("Library/Application Support/PrismLauncher/instances"));
             push("MultiMC", h.join("Library/Application Support/MultiMC/instances"));
-            push("Modrinth App", h.join("Library/Application Support/com.modrinth.theseus/profiles"));
+            push("Modrinth App", h.join("Library/Application Support/ModrinthApp/profiles"));
+            push("Modrinth App (legacy)", h.join("Library/Application Support/com.modrinth.theseus/profiles"));
             push("CurseForge", h.join("Library/Application Support/curseforge/minecraft/Instances"));
             push("CurseForge", h.join("Documents/curseforge/minecraft/Instances"));
         }
@@ -169,7 +173,8 @@ pub fn default_instance_folders() -> Vec<LauncherDefault> {
         }
         if let Some(up) = &userprofile {
             push("CurseForge", up.join("curseforge/minecraft/Instances"));
-            push("Modrinth App", up.join("AppData/Roaming/com.modrinth.theseus/profiles"));
+            push("Modrinth App", up.join("AppData/Roaming/ModrinthApp/profiles"));
+            push("Modrinth App (legacy)", up.join("AppData/Roaming/com.modrinth.theseus/profiles"));
         }
     }
 
