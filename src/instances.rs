@@ -132,6 +132,7 @@ pub fn default_instance_folders() -> Vec<LauncherDefault> {
             push("Modrinth App (Flatpak)", h.join(".var/app/com.modrinth.ModrinthApp/data/ModrinthApp/profiles"));
 
             // CurseForge (Linux installs vary; include common locations)
+            push("CurseForge", h.join("Documents/curseforge/minecraft/Instances"));
             push("CurseForge", h.join(".config/curseforge/minecraft/Instances"));
             push("CurseForge", h.join(".curseforge/minecraft/Instances"));
             push("CurseForge", h.join("curseforge/minecraft/Instances"));
