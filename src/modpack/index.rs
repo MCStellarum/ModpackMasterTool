@@ -20,7 +20,7 @@ pub struct ModIndex {
     pub namespaces_seen: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModRecord {
     pub mod_id: String,          // best key (jar modid or slug or normalized name)
     pub name: String,
@@ -31,6 +31,9 @@ pub struct ModRecord {
     pub icon_path: Option<String>,
     pub source: ModSource,
     pub item_count: usize,
+    pub block_count: usize,
+    pub fluid_count: usize,
+    pub texture_count: usize,
     pub script_ref_count: usize,
 }
 
@@ -66,6 +69,9 @@ impl ModIndex {
                 icon_path: j.icon_path.clone(),
                 source: ModSource::Jar,
                 item_count: 0,
+                block_count: 0,
+                fluid_count: 0,
+                texture_count: 0,
                 script_ref_count: 0,
             };
             idx.insert_or_merge(rec);
@@ -84,6 +90,9 @@ impl ModIndex {
                 icon_path: None,
                 source: ModSource::Modlist,
                 item_count: 0,
+                block_count: 0,
+                fluid_count: 0,
+                texture_count: 0,
                 script_ref_count: 0,
             };
             idx.insert_or_merge(rec);
@@ -160,7 +169,10 @@ impl ModIndex {
         for (i, m) in self.mods.iter().enumerate() { map.insert(m.mod_id.to_lowercase(), i); }
         for (ns, items) in &items_by_mod {
             if let Some(&i) = map.get(&ns.to_lowercase()) {
-                self.mods[i].item_count = items.len();
+                self.mods[i].item_count = items.iter().filter(|id| classify_asset_kind(id) == "item").count();
+                self.mods[i].block_count = items.iter().filter(|id| classify_asset_kind(id) == "block").count();
+                self.mods[i].fluid_count = items.iter().filter(|id| classify_asset_kind(id) == "fluid").count();
+                self.mods[i].texture_count = items.iter().filter_map(|id| self.item_assets.get(id)).map(|v| v.len()).sum();
             }
         }
         for (ns, c) in script_counts {
@@ -270,12 +282,58 @@ impl ModIndex {
         }).collect()
     }
 
+    pub fn mods_sorted(&self, filter: &str, sort: ModSort, desc: bool) -> Vec<&ModRecord> {
+        let mut v = self.mods_filtered(filter);
+        v.sort_by(|a, b| {
+            let ord = match sort {
+                ModSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.mod_id.cmp(&b.mod_id)),
+                ModSort::Id => a.mod_id.to_lowercase().cmp(&b.mod_id.to_lowercase()),
+                ModSort::Source => format!("{:?}", a.source).cmp(&format!("{:?}", b.source)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                ModSort::Items => a.item_count.cmp(&b.item_count).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                ModSort::Blocks => a.block_count.cmp(&b.block_count).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                ModSort::Fluids => a.fluid_count.cmp(&b.fluid_count).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                ModSort::Textures => a.texture_count.cmp(&b.texture_count).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                ModSort::Version => a.version.clone().unwrap_or_default().cmp(&b.version.clone().unwrap_or_default()).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            };
+            if desc { ord.reverse() } else { ord }
+        });
+        v
+    }
+
+
     pub fn items_for_mod(&self, mod_id: &str) -> Vec<String> {
         let mut v: Vec<String> = self.items_by_mod.get(mod_id)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
         v.sort();
         v
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModSort {
+    Name,
+    Id,
+    Source,
+    Items,
+    Blocks,
+    Fluids,
+    Textures,
+    Version,
+}
+
+impl ModSort {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ModSort::Name => "Name",
+            ModSort::Id => "Mod ID",
+            ModSort::Source => "Source",
+            ModSort::Items => "Items",
+            ModSort::Blocks => "Blocks",
+            ModSort::Fluids => "Fluids",
+            ModSort::Textures => "Textures",
+            ModSort::Version => "Version",
+        }
     }
 }
 
@@ -287,6 +345,14 @@ fn slugify(s: &str) -> String {
         else if c == '-' || c == '_' || c == ' ' || c == '.' { if !out.ends_with('_') { out.push('_'); } }
     }
     out.trim_matches('_').to_string()
+}
+
+pub fn classify_asset_kind(id: &str) -> &'static str {
+    let s = id.to_lowercase();
+    if s.contains("fluid") || (s.ends_with("_bucket") && s.contains("molten")) { return "fluid"; }
+    // heuristic: if it came from block texture/model it may be block; name fallback
+    if s.contains("block/") { return "block"; }
+    "item"
 }
 
 fn lang_key_to_id(key: &str) -> Option<String> {

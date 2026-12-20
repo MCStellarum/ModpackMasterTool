@@ -33,7 +33,7 @@ use crate::kubejs::model::{KubeJsProject, ScriptKind};
 use crate::kubejs::scan::scan_kubejs;
 use crate::modpack::jar::{scan_mods_dir, JarModInfo};
 use crate::modpack::modlist::{parse_modlist_html, ModEntry};
-use crate::modpack::index::ModIndex;
+use crate::modpack::index::{ModIndex, ModSort};
 use crate::modpack::Modpack;
 use crate::quests::loader::{load_quests_dir, save_quest_file};
 use crate::quests::model::{self, summarize_quests, QuestFile, QuestFileKind};
@@ -888,6 +888,11 @@ pub struct PackBenchApp {
 
     // Item/mod index
     mod_index: ModIndex,
+    mod_sort: ModSort,
+    mod_sort_desc: bool,
+    mod_detail_id: Option<String>,
+    mod_detail_filter: String,
+    mod_detail_tab: String,
     selected_mod_id: Option<String>,
     item_filter: String,
     group_by_namespace: bool,
@@ -1036,6 +1041,11 @@ impl PackBenchApp {
             mod_filter: String::new(),
             show_jars: false,
             mod_index: ModIndex::default(),
+            mod_sort: ModSort::Name,
+            mod_sort_desc: false,
+            mod_detail_id: None,
+            mod_detail_filter: String::new(),
+            mod_detail_tab: "items".to_string(),
             selected_mod_id: None,
             item_filter: String::new(),
             group_by_namespace: true,
@@ -3977,47 +3987,81 @@ impl PackBenchApp {
     }
 
     fn ui_mods(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Mods / Icon Sources");
-            ui.label(format!("{} modlist entries | {} jar files scanned", self.mod_entries.len(), self.jar_mods.len()));
-            ui.checkbox(&mut self.show_jars, "Show jar scan");
+            ui.label(format!("{} modlist entries | {} jar files scanned | {} indexed", self.mod_entries.len(), self.jar_mods.len(), self.mod_index.mods.len()));
+            if ui.button("Reload modlist/jars").clicked() {
+                if let Some(mp) = self.modpack.clone() {
+                    self.mod_entries.clear();
+                    self.jar_mods.clear();
+                    if let Some(html) = &mp.modlist_html { if let Ok(v) = parse_modlist_html(html) { self.mod_entries = v; } }
+                    if let Some(mods_dir) = &mp.mods_dir { if let Ok(v) = scan_mods_dir(mods_dir) { self.jar_mods = v; } }
+                    self.mod_index = ModIndex::build(&self.mod_entries, &self.jar_mods, mp.kubejs.as_deref());
+                    self.status = "Reloaded mods/jars.".into();
+                }
+            }
+            ui.checkbox(&mut self.show_jars, "Show jars table");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("mods_view").selected_text("⚙ View").show_ui(ui, |ui| {
+                    ui.checkbox(&mut self.ui.mods_browser, "Mods table");
+                    ui.checkbox(&mut self.ui.mods_jars, "Jar details table");
+                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
+                });
+            });
         });
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Filter:");
             ui.text_edit_singleline(&mut self.mod_filter);
+            ui.separator();
+            ui.label("Sort:");
+            egui::ComboBox::from_id_salt("mods_sort").selected_text(self.mod_sort.label()).show_ui(ui, |ui| {
+                for opt in [ModSort::Name, ModSort::Id, ModSort::Source, ModSort::Items, ModSort::Blocks, ModSort::Fluids, ModSort::Textures, ModSort::Version] {
+                    ui.selectable_value(&mut self.mod_sort, opt, opt.label());
+                }
+            });
+            let dir_label = if self.mod_sort_desc { "Desc" } else { "Asc" };
+            if ui.button(dir_label).clicked() { self.mod_sort_desc = !self.mod_sort_desc; }
         });
         ui.separator();
 
-        let filter = self.mod_filter.to_lowercase();
+        let filter = self.mod_filter.clone();
+        let mut open_mod: Option<String> = None;
+        let mut open_items: Option<String> = None;
+
         egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
             if !self.show_jars {
-                ui.label("Mod index (merged from modlist.html + jar metadata) — grouped/deciphered by mod ID/slug:");
+                if !self.ui.mods_browser {
+                    ui.label("Mods table hidden (enable in ⚙ View).");
+                } else {
+                ui.label("Mod index (merged from modlist.html + jar metadata). Click a row's Details to inspect items/blocks/fluids/textures.");
                 ui.add_space(4.0);
                 egui::Grid::new("mods_grid").striped(true).min_col_width(60.0).show(ui, |ui| {
-                    ui.strong("Name"); ui.strong("Mod ID / Slug"); ui.strong("Source"); ui.strong("Items seen"); ui.strong("Version"); ui.strong("URL"); ui.end_row();
-                    for m in self.mod_index.mods_filtered(&filter) {
+                    ui.strong("Name"); ui.strong("Mod ID / Slug"); ui.strong("Source"); ui.strong("Items"); ui.strong("Blocks"); ui.strong("Fluids"); ui.strong("Textures"); ui.strong("Version"); ui.strong("Actions"); ui.end_row();
+                    for m in self.mod_index.mods_sorted(&filter, self.mod_sort, self.mod_sort_desc) {
                         ui.label(&m.name);
                         ui.monospace(&m.mod_id);
                         ui.label(format!("{:?}", m.source));
-                        if m.item_count > 0 {
-                            if ui.button(m.item_count.to_string()).clicked() {
-                                self.selected_mod_id = Some(m.mod_id.clone());
-                                self.tab = Tab::Items;
-                            }
-                        } else {
-                            ui.label("-");
-                        }
+                        ui.label(m.item_count.to_string());
+                        ui.label(m.block_count.to_string());
+                        ui.label(m.fluid_count.to_string());
+                        ui.label(m.texture_count.to_string());
                         ui.label(m.version.as_deref().unwrap_or("-"));
-                        if let Some(url) = &m.url {
-                            if ui.small_button("open").clicked() { let _ = open::that(url); }
-                        } else {
-                            ui.label("-");
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Details").clicked() { open_mod = Some(m.mod_id.clone()); }
+                            if ui.small_button("Open items").clicked() { open_items = Some(m.mod_id.clone()); }
+                            if let Some(url) = &m.url {
+                                if ui.small_button("URL").clicked() { let _ = open::that(url); }
+                            }
+                        });
                         ui.end_row();
                     }
                 });
+                }
             } else {
+                if !self.ui.mods_jars {
+                    ui.label("Jar details hidden (enable in ⚙ View).");
+                } else {
                 ui.label("Scanned jar metadata (from mods/*.jar) — mod IDs help map items/icons to mods:");
                 ui.add_space(4.0);
                 egui::Grid::new("jars_grid").striped(true).min_col_width(60.0).show(ui, |ui| {
@@ -4026,7 +4070,7 @@ impl PackBenchApp {
                         let name = j.name.as_deref().unwrap_or("-");
                         let mid = j.mod_id.as_deref().unwrap_or("-");
                         let hay = format!("{} {} {}", name, mid, j.jar_path.file_name().and_then(|s| s.to_str()).unwrap_or("")).to_lowercase();
-                        if !filter.is_empty() && !hay.contains(&filter) { continue; }
+                        if !filter.is_empty() && !hay.to_lowercase().contains(&filter.to_lowercase()) { continue; }
                         ui.monospace(mid);
                         ui.label(name);
                         ui.label(j.version.as_deref().unwrap_or("-"));
@@ -4034,6 +4078,133 @@ impl PackBenchApp {
                         ui.label(j.icon_path.as_deref().unwrap_or("-"));
                         ui.end_row();
                     }
+                });
+                }
+            }
+        });
+
+        if let Some(mod_id) = open_items {
+            self.selected_mod_id = Some(mod_id.clone());
+            self.mod_detail_id = Some(mod_id);
+            self.tab = Tab::Items;
+        }
+        if let Some(mod_id) = open_mod {
+            self.mod_detail_id = Some(mod_id);
+            self.mod_detail_tab = "items".into();
+            self.mod_detail_filter.clear();
+        }
+
+        self.ui_mod_detail_window(ui);
+    }
+
+    fn ui_mod_detail_window(&mut self, ui: &mut egui::Ui) {
+        let Some(mod_id) = self.mod_detail_id.clone() else { return; };
+        let mut open = true;
+        let mut jump_to_items = false;
+        let mut close = false;
+        let record = self.mod_index.mods.iter().find(|m| m.mod_id == mod_id).cloned();
+        let Some(rec) = record else { self.mod_detail_id = None; return; };
+
+        let ids = self.mod_index.items_for_mod(&mod_id);
+        let filter = self.mod_detail_filter.to_lowercase();
+        let mut items: Vec<String> = Vec::new();
+        let mut blocks: Vec<String> = Vec::new();
+        let mut fluids: Vec<String> = Vec::new();
+        for id in &ids {
+            let hay = id.to_lowercase();
+            if !filter.is_empty() && !hay.contains(&filter) {
+                continue;
+            }
+            let kind = crate::modpack::index::classify_asset_kind(id);
+            // also treat texture paths under block/ as block-like in counts already; keep simple split
+            let is_block = kind == "block" || self.mod_index.item_assets.get(id).map(|paths| paths.iter().any(|p| p.to_string_lossy().replace('\\', "/").contains("/textures/block/"))).unwrap_or(false);
+            let is_fluid = kind == "fluid";
+            if is_fluid { fluids.push(id.clone()); }
+            else if is_block { blocks.push(id.clone()); }
+            else { items.push(id.clone()); }
+        }
+
+        egui::Window::new(format!("Mod details: {}", rec.name))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(760.0)
+            .default_height(520.0)
+            .show(ui.ctx(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&rec.name).strong());
+                    ui.monospace(&rec.mod_id);
+                    ui.label(format!("source: {:?}", rec.source));
+                    if let Some(v) = &rec.version { ui.label(format!("version: {}", v)); }
+                });
+                if let Some(url) = &rec.url {
+                    ui.horizontal(|ui| {
+                        ui.label("URL:");
+                        if ui.link(url).clicked() { let _ = open::that(url); }
+                    });
+                }
+                ui.small(format!("Indexed IDs: {} total ({} item, {} block, {} fluid, {} texture files)", ids.len(), rec.item_count, rec.block_count, rec.fluid_count, rec.texture_count));
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Filter:");
+                    ui.text_edit_singleline(&mut self.mod_detail_filter);
+                    ui.separator();
+                    ui.selectable_value(&mut self.mod_detail_tab, "items".to_string(), format!("Items ({})", items.len()));
+                    ui.selectable_value(&mut self.mod_detail_tab, "blocks".to_string(), format!("Blocks ({})", blocks.len()));
+                    ui.selectable_value(&mut self.mod_detail_tab, "fluids".to_string(), format!("Fluids ({})", fluids.len()));
+                    ui.selectable_value(&mut self.mod_detail_tab, "textures".to_string(), "Textures");
+                    if ui.button("Open in Items tab").clicked() { jump_to_items = true; }
+                    if ui.button("Close").clicked() { close = true; }
+                });
+                ui.separator();
+
+                match self.mod_detail_tab.as_str() {
+                    "blocks" => Self::render_mod_id_list(ui, &blocks, "mod_detail_blocks"),
+                    "fluids" => Self::render_mod_id_list(ui, &fluids, "mod_detail_fluids"),
+                    "textures" => {
+                        let mut tex_ids: Vec<String> = ids.iter().filter(|id| self.mod_index.item_assets.get(*id).map(|v| !v.is_empty()).unwrap_or(false)).cloned().collect();
+                        if !filter.is_empty() { tex_ids.retain(|id| id.to_lowercase().contains(&filter)); }
+                        egui::ScrollArea::vertical().id_salt("mod_detail_textures").auto_shrink([false,false]).show(ui, |ui| {
+                            if tex_ids.is_empty() {
+                                ui.label("No textures/assets indexed for this mod/namespace.");
+                            } else {
+                                for id in tex_ids {
+                                    ui.collapsing(&id, |ui| {
+                                        if let Some(paths) = self.mod_index.item_assets.get(&id) {
+                                            for p in paths {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.monospace(p.display().to_string());
+                                                    if ui.small_button("Open location").clicked() { open_file_location(p); }
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    _ => Self::render_mod_id_list(ui, &items, "mod_detail_items"),
+                }
+            });
+
+        if jump_to_items {
+            self.selected_mod_id = Some(mod_id.clone());
+            self.tab = Tab::Items;
+        }
+        if close || !open {
+            self.mod_detail_id = None;
+        }
+    }
+
+    fn render_mod_id_list(ui: &mut egui::Ui, ids: &[String], salt: &str) {
+        egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false,false]).show(ui, |ui| {
+            if ids.is_empty() {
+                ui.label("No entries (or filtered out).");
+                return;
+            }
+            for id in ids {
+                ui.horizontal(|ui| {
+                    ui.monospace(id);
+                    if ui.small_button("Copy").clicked() { ui.ctx().copy_text(id.clone()); }
                 });
             }
         });
