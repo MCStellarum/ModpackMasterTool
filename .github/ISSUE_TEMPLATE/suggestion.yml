@@ -27,6 +27,10 @@ body:
       placeholder: "agent name / @person"
     validations:
       required: false
+  - type: markdown
+    attributes:
+      value: |
+        **Agent reports:** include as much detail as possible (context, logs/output, file paths, commands run, and anything else that helps reproduce or understand the request).
   - type: textarea
     id: problem
     attributes:

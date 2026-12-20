@@ -27,6 +27,10 @@ body:
       placeholder: "agent name / @person"
     validations:
       required: false
+  - type: markdown
+    attributes:
+      value: |
+        **Agent reports:** include as much detail as possible. For bugs, add log snippets, full error output, stack traces, exact commands/steps, file paths, and environment details.
   - type: textarea
     id: summary
     attributes:
@@ -86,7 +90,7 @@ body:
     id: logs
     attributes:
       label: Logs or error output
-      description: Paste any relevant logs, terminal output, or screenshots.
+      description: Paste relevant logs, terminal output, or screenshots. For agent reports, include log snippets/error output when available.
       render: text
     validations:
       required: false
