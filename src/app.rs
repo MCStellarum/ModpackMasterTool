@@ -62,14 +62,60 @@ enum QuestEditMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KubeBlockKind {
-    RecipeEvent,
     Shaped,
     Shapeless,
     Smelting,
     Blasting,
+    Smoking,
+    CampfireCooking,
+    Stonecutting,
+    SmithingTransform,
     RemoveOutput,
+    RemoveInput,
     RemoveMod,
+    ReplaceInput,
+    ReplaceOutput,
     Custom,
+}
+
+impl KubeBlockKind {
+    fn label(&self) -> &'static str {
+        match self {
+            KubeBlockKind::Shaped => "Shaped crafting",
+            KubeBlockKind::Shapeless => "Shapeless crafting",
+            KubeBlockKind::Smelting => "Smelting",
+            KubeBlockKind::Blasting => "Blasting",
+            KubeBlockKind::Smoking => "Smoking",
+            KubeBlockKind::CampfireCooking => "Campfire cooking",
+            KubeBlockKind::Stonecutting => "Stonecutting",
+            KubeBlockKind::SmithingTransform => "Smithing transform",
+            KubeBlockKind::RemoveOutput => "Remove by output",
+            KubeBlockKind::RemoveInput => "Remove by input",
+            KubeBlockKind::RemoveMod => "Remove by mod",
+            KubeBlockKind::ReplaceInput => "Replace input",
+            KubeBlockKind::ReplaceOutput => "Replace output",
+            KubeBlockKind::Custom => "Custom JS",
+        }
+    }
+
+    fn palette() -> &'static [KubeBlockKind] {
+        &[
+            KubeBlockKind::Shaped,
+            KubeBlockKind::Shapeless,
+            KubeBlockKind::Smelting,
+            KubeBlockKind::Blasting,
+            KubeBlockKind::Smoking,
+            KubeBlockKind::CampfireCooking,
+            KubeBlockKind::Stonecutting,
+            KubeBlockKind::SmithingTransform,
+            KubeBlockKind::RemoveOutput,
+            KubeBlockKind::RemoveInput,
+            KubeBlockKind::RemoveMod,
+            KubeBlockKind::ReplaceInput,
+            KubeBlockKind::ReplaceOutput,
+            KubeBlockKind::Custom,
+        ]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,88 +123,370 @@ struct KubeBlock {
     kind: KubeBlockKind,
     output: String,
     input: String,
+    input2: String,
     pattern: [String; 3],
     keys: String, // "A=minecraft:stone,B=minecraft:stick"
     custom: String,
 }
 
 impl KubeBlock {
-    fn title(&self) -> &'static str {
-        match self.kind {
-            KubeBlockKind::RecipeEvent => "ServerEvents.recipes",
-            KubeBlockKind::Shaped => "Shaped recipe",
-            KubeBlockKind::Shapeless => "Shapeless recipe",
-            KubeBlockKind::Smelting => "Smelting",
-            KubeBlockKind::Blasting => "Blasting",
-            KubeBlockKind::RemoveOutput => "Remove by output",
-            KubeBlockKind::RemoveMod => "Remove by mod",
-            KubeBlockKind::Custom => "Custom JS",
+    fn new(kind: KubeBlockKind) -> Self {
+        match kind {
+            KubeBlockKind::Shaped => Self {
+                kind,
+                output: "minecraft:output_item".into(),
+                input: String::new(),
+                input2: String::new(),
+                pattern: ["AAA".into(), " B ".into(), "AAA".into()],
+                keys: "A=minecraft:stone,B=minecraft:stick".into(),
+                custom: String::new(),
+            },
+            KubeBlockKind::Shapeless => Self {
+                kind,
+                output: "minecraft:output_item".into(),
+                input: "minecraft:stone,minecraft:stick".into(),
+                input2: String::new(),
+                pattern: Default::default(),
+                keys: String::new(),
+                custom: String::new(),
+            },
+            KubeBlockKind::Smelting | KubeBlockKind::Blasting | KubeBlockKind::Smoking | KubeBlockKind::CampfireCooking | KubeBlockKind::Stonecutting => Self {
+                kind,
+                output: "minecraft:output_item".into(),
+                input: "minecraft:input_item".into(),
+                input2: String::new(),
+                pattern: Default::default(),
+                keys: String::new(),
+                custom: String::new(),
+            },
+            KubeBlockKind::SmithingTransform => Self {
+                kind,
+                output: "minecraft:netherite_pickaxe".into(),
+                input: "minecraft:netherite_upgrade_smithing_template".into(), // template
+                input2: "minecraft:diamond_pickaxe,minecraft:netherite_ingot".into(), // base,addition
+                pattern: Default::default(),
+                keys: String::new(),
+                custom: String::new(),
+            },
+            KubeBlockKind::RemoveOutput => Self { kind, output: "modid:item_id".into(), input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
+            KubeBlockKind::RemoveInput => Self { kind, output: String::new(), input: "modid:item_id".into(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
+            KubeBlockKind::RemoveMod => Self { kind, output: String::new(), input: "modid".into(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
+            KubeBlockKind::ReplaceInput => Self { kind, output: "minecraft:new_item".into(), input: "minecraft:old_item".into(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
+            KubeBlockKind::ReplaceOutput => Self { kind, output: "minecraft:new_item".into(), input: "minecraft:old_item".into(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
+            KubeBlockKind::Custom => Self {
+                kind,
+                output: String::new(),
+                input: String::new(),
+                input2: String::new(),
+                pattern: Default::default(),
+                keys: String::new(),
+                custom: "  // custom KubeJS recipe code\n  // event.shaped('minecraft:stick', ['A','A'], { A: 'minecraft:oak_planks' })\n".into(),
+            },
         }
+    }
+
+    fn title(&self) -> &'static str {
+        self.kind.label()
     }
 
     fn to_js(&self) -> String {
         match self.kind {
-            KubeBlockKind::RecipeEvent => "ServerEvents.recipes((event) => {\n  // ...\n});".to_string(),
             KubeBlockKind::Shaped => {
                 let mut map_lines = Vec::new();
                 for part in self.keys.split(',') {
                     let part = part.trim();
                     if part.is_empty() { continue; }
                     if let Some((k,v)) = part.split_once('=') {
-                        map_lines.push(format!("    {}: '{}'", k.trim(), v.trim()));
+                        let key = k.trim();
+                        let val = v.trim();
+                        if !key.is_empty() && !val.is_empty() {
+                            map_lines.push(format!("    {}: '{}'", key, val));
+                        }
                     }
                 }
                 let map = if map_lines.is_empty() { "    A: 'minecraft:air'".to_string() } else { map_lines.join(",\n") };
                 format!(
-"  event.shaped('{}', [\n    '{}',\n    '{}',\n    '{}'\n  ], {{\n{}\n  }});",
-                    self.output.trim(),
-                    self.pattern[0], self.pattern[1], self.pattern[2],
+"  event.shaped('{}', [\n    '{}',\n    '{}',\n    '{}'\n  ], {{\n{}\n  }})",
+                    escape_js_single(self.output.trim()),
+                    escape_js_single(&self.pattern[0]),
+                    escape_js_single(&self.pattern[1]),
+                    escape_js_single(&self.pattern[2]),
                     map
                 )
             }
             KubeBlockKind::Shapeless => {
-                let items: Vec<String> = self.input.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| format!("    '{}'", s)).collect();
+                let items: Vec<String> = self.input.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| format!("    '{}'", escape_js_single(s))).collect();
                 let items = if items.is_empty() { "    'minecraft:air'".to_string() } else { items.join(",\n") };
-                format!("  event.shapeless('{}', [\n{}\n  ]);", self.output.trim(), items)
+                format!("  event.shapeless('{}', [\n{}\n  ])", escape_js_single(self.output.trim()), items)
             }
-            KubeBlockKind::Smelting => format!("  event.smelting('{}', '{}');", self.output.trim(), self.input.trim()),
-            KubeBlockKind::Blasting => format!("  event.blasting('{}', '{}');", self.output.trim(), self.input.trim()),
-            KubeBlockKind::RemoveOutput => format!("  event.remove({{ output: '{}' }});", self.output.trim()),
-            KubeBlockKind::RemoveMod => format!("  event.remove({{ mod: '{}' }});", self.input.trim()),
+            KubeBlockKind::Smelting => format!("  event.smelting('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
+            KubeBlockKind::Blasting => format!("  event.blasting('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
+            KubeBlockKind::Smoking => format!("  event.smoking('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
+            KubeBlockKind::CampfireCooking => format!("  event.campfireCooking('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
+            KubeBlockKind::Stonecutting => format!("  event.stonecutting('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
+            KubeBlockKind::SmithingTransform => {
+                let mut parts = self.input2.split(',').map(|s| s.trim()).filter(|s| !s.is_empty());
+                let base = parts.next().unwrap_or("minecraft:diamond_pickaxe");
+                let addition = parts.next().unwrap_or("minecraft:netherite_ingot");
+                format!(
+                    "  event.smithing('{}', '{}', '{}', '{}')",
+                    escape_js_single(self.output.trim()),
+                    escape_js_single(self.input.trim()),
+                    escape_js_single(base),
+                    escape_js_single(addition)
+                )
+            }
+            KubeBlockKind::RemoveOutput => format!("  event.remove({{ output: '{}' }})", escape_js_single(self.output.trim())),
+            KubeBlockKind::RemoveInput => format!("  event.remove({{ input: '{}' }})", escape_js_single(self.input.trim())),
+            KubeBlockKind::RemoveMod => format!("  event.remove({{ mod: '{}' }})", escape_js_single(self.input.trim())),
+            KubeBlockKind::ReplaceInput => format!("  event.replaceInput({{ input: '{}' }}, '{}', '{}')", escape_js_single(self.input.trim()), escape_js_single(self.input.trim()), escape_js_single(self.output.trim())),
+            KubeBlockKind::ReplaceOutput => format!("  event.replaceOutput({{ output: '{}' }}, '{}', '{}')", escape_js_single(self.input.trim()), escape_js_single(self.input.trim()), escape_js_single(self.output.trim())),
             KubeBlockKind::Custom => {
                 let mut c = self.custom.clone();
+                if c.trim().is_empty() {
+                    c = "  // custom code".to_string();
+                }
                 if !c.ends_with('\n') { c.push('\n'); }
                 c
             }
         }
     }
+
+    fn validate(&self) -> Vec<String> {
+        let mut issues = Vec::new();
+        let has_ns = |s: &str| s.contains(':') || s.trim().is_empty();
+        match self.kind {
+            KubeBlockKind::Shaped => {
+                if self.output.trim().is_empty() { issues.push("Output item is empty".into()); }
+                if !self.output.contains(':') && !self.output.trim().is_empty() { issues.push("Output should be namespaced (modid:item)".into()); }
+                let mut used = std::collections::BTreeSet::new();
+                for row in &self.pattern {
+                    for ch in row.chars() { if ch != ' ' { used.insert(ch); } }
+                }
+                if used.is_empty() { issues.push("Pattern is empty".into()); }
+                for part in self.keys.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() { continue; }
+                    if let Some((k,v)) = part.split_once('=') {
+                        let k = k.trim();
+                        let v = v.trim();
+                        if k.len() != 1 { issues.push(format!("Key '{}' should be one character", k)); }
+                        if !v.contains(':') { issues.push(format!("Key {} value should be namespaced", k)); }
+                        used.remove(&k.chars().next().unwrap_or(' '));
+                    } else {
+                        issues.push(format!("Bad key mapping '{}', expected A=modid:item", part));
+                    }
+                }
+                for missing in used { issues.push(format!("Pattern uses '{}' but no key mapping was provided", missing)); }
+            }
+            KubeBlockKind::Shapeless => {
+                if self.output.trim().is_empty() { issues.push("Output item is empty".into()); }
+                if !self.output.contains(':') && !self.output.trim().is_empty() { issues.push("Output should be namespaced (modid:item)".into()); }
+                let items: Vec<_> = self.input.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if items.is_empty() { issues.push("No input items".into()); }
+                for it in items { if !it.contains(':') { issues.push(format!("Input '{}' should be namespaced", it)); } }
+            }
+            KubeBlockKind::Smelting | KubeBlockKind::Blasting | KubeBlockKind::Smoking | KubeBlockKind::CampfireCooking | KubeBlockKind::Stonecutting => {
+                if self.input.trim().is_empty() { issues.push("Input is empty".into()); }
+                if self.output.trim().is_empty() { issues.push("Output is empty".into()); }
+                if !self.input.trim().is_empty() && !self.input.contains(':') { issues.push("Input should be namespaced".into()); }
+                if !self.output.trim().is_empty() && !self.output.contains(':') { issues.push("Output should be namespaced".into()); }
+            }
+            KubeBlockKind::SmithingTransform => {
+                if self.output.trim().is_empty() { issues.push("Result is empty".into()); }
+                if self.input.trim().is_empty() { issues.push("Template is empty".into()); }
+                let parts: Vec<_> = self.input2.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if parts.len() < 2 { issues.push("Need base and addition (comma separated)".into()); }
+                for s in [self.output.trim(), self.input.trim()].into_iter().chain(parts.into_iter()) {
+                    if !s.is_empty() && !s.contains(':') { issues.push(format!("'{}' should be namespaced", s)); }
+                }
+            }
+            KubeBlockKind::RemoveOutput => { if self.output.trim().is_empty() { issues.push("Output filter is empty".into()); } }
+            KubeBlockKind::RemoveInput => { if self.input.trim().is_empty() { issues.push("Input filter is empty".into()); } }
+            KubeBlockKind::RemoveMod => { if self.input.trim().is_empty() { issues.push("Mod id is empty".into()); } }
+            KubeBlockKind::ReplaceInput | KubeBlockKind::ReplaceOutput => {
+                if self.input.trim().is_empty() || self.output.trim().is_empty() { issues.push("Both old and new item ids are required".into()); }
+                if !self.input.trim().is_empty() && !self.input.contains(':') { issues.push("Old item should be namespaced".into()); }
+                if !self.output.trim().is_empty() && !self.output.contains(':') { issues.push("New item should be namespaced".into()); }
+            }
+            KubeBlockKind::Custom => { if self.custom.trim().is_empty() { issues.push("Custom block is empty".into()); } }
+        }
+        let _ = has_ns;
+        issues
+    }
+}
+
+fn escape_js_single(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 fn default_kube_builder_blocks() -> Vec<KubeBlock> {
-    vec![
-        KubeBlock {
-            kind: KubeBlockKind::Shaped,
-            output: "minecraft:diamond".into(),
-            input: String::new(),
-            pattern: ["AAA".into(), "A A".into(), "AAA".into()],
-            keys: "A=minecraft:dirt".into(),
-            custom: String::new(),
-        }
-    ]
+    vec![KubeBlock::new(KubeBlockKind::Shaped)]
 }
 
 fn generate_kube_script(blocks: &[KubeBlock]) -> String {
     let mut inner = String::new();
     for b in blocks {
-        if matches!(b.kind, KubeBlockKind::RecipeEvent) { continue; }
         inner.push_str(&b.to_js());
         if !inner.ends_with('\n') { inner.push('\n'); }
         inner.push('\n');
     }
     if inner.trim().is_empty() {
-        inner.push_str("  // Add recipe blocks from the builder on the left.\n");
+        inner.push_str("  // Add recipe blocks from the builder.\n");
     }
-    format!("// Generated/edited by PackBench visual builder\nServerEvents.recipes((event) => {{\n{}}});\n", inner)
+    format!("// Generated/edited by PackBench visual builder\nServerEvents.recipes(event => {{\n{}}})\n", inner)
+}
+
+#[derive(Debug, Clone)]
+struct KubeDiag {
+    line: usize,
+    level: &'static str,
+    message: String,
+}
+
+fn analyze_kube_script(text: &str) -> Vec<KubeDiag> {
+    let mut diags = Vec::new();
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut in_str: Option<char> = None;
+    let mut escape = false;
+    let mut line = 1usize;
+    for ch in text.chars() {
+        if ch == '\n' { line += 1; }
+        if let Some(q) = in_str {
+            if escape { escape = false; continue; }
+            if ch == '\\' { escape = true; continue; }
+            if ch == q { in_str = None; }
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => in_str = Some(ch),
+            '(' | '{' | '[' => stack.push((ch, line)),
+            ')' => match stack.pop() {
+                Some(('(', _)) => {}
+                Some((other, l)) => diags.push(KubeDiag { line, level: "error", message: format!("Mismatched ')' (opened '{}' on line {})", other, l) }),
+                None => diags.push(KubeDiag { line, level: "error", message: "Unexpected ')'".into() }),
+            },
+            '}' => match stack.pop() {
+                Some(('{', _)) => {}
+                Some((other, l)) => diags.push(KubeDiag { line, level: "error", message: format!("Mismatched '}}' (opened '{}' on line {})", other, l) }),
+                None => diags.push(KubeDiag { line, level: "error", message: "Unexpected '}'".into() }),
+            },
+            ']' => match stack.pop() {
+                Some(('[', _)) => {}
+                Some((other, l)) => diags.push(KubeDiag { line, level: "error", message: format!("Mismatched ']' (opened '{}' on line {})", other, l) }),
+                None => diags.push(KubeDiag { line, level: "error", message: "Unexpected ']'".into() }),
+            },
+            _ => {}
+        }
+    }
+    if let Some(q) = in_str {
+        diags.push(KubeDiag { line, level: "error", message: format!("Unclosed string ({})", q) });
+    }
+    for (ch, l) in stack {
+        diags.push(KubeDiag { line: l, level: "error", message: format!("Unclosed '{}'", ch) });
+    }
+    let lower = text.to_lowercase();
+    if !lower.contains("serverevents.recipes") && !lower.contains("serverevents.") && !lower.contains("startupjs") && !lower.contains("clientevents.") && !lower.contains("itemevents.") && !lower.contains("blockevents.") {
+        // only warn for .js files-like content
+        if lower.contains("event.shaped") || lower.contains("event.shapeless") || lower.contains("event.smelting") {
+            diags.push(KubeDiag { line: 1, level: "warn", message: "Recipe calls found but no ServerEvents.recipes(...) wrapper detected".into() });
+        }
+    }
+    for (i, raw) in text.lines().enumerate() {
+        let t = raw.trim();
+        if t.contains("event.shaped(") && !t.contains("//") && !t.contains("/*") {
+            // lightweight hint only
+        }
+        if t.starts_with("event.") {
+            diags.push(KubeDiag { line: i + 1, level: "warn", message: "Found 'event.' at top level; did you mean inside a ServerEvents callback?".into() });
+        }
+        if t.contains("minecraft:") && t.contains("\"") && !t.contains("'") && t.contains("event.") {
+            // not an error, just ignore
+        }
+    }
+    if diags.is_empty() {
+        diags.push(KubeDiag { line: 0, level: "ok", message: "No basic syntax issues found.".into() });
+    }
+    diags
+}
+
+fn kubejs_syntax_layouter(ui: &egui::Ui, text: &str, _wrap_width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::TextFormat::simple(egui::FontId::monospace(13.0), ui.visuals().text_color());
+    let comment = egui::TextFormat::simple(egui::FontId::monospace(13.0), egui::Color32::from_rgb(120, 170, 120));
+    let stringc = egui::TextFormat::simple(egui::FontId::monospace(13.0), egui::Color32::from_rgb(220, 190, 120));
+    let keyw = egui::TextFormat::simple(egui::FontId::monospace(13.0), egui::Color32::from_rgb(120, 180, 255));
+    let numc = egui::TextFormat::simple(egui::FontId::monospace(13.0), egui::Color32::from_rgb(200, 160, 255));
+    let callc = egui::TextFormat::simple(egui::FontId::monospace(13.0), egui::Color32::from_rgb(255, 220, 140));
+
+    let keywords = ["function","const","let","var","return","if","else","for","while","true","false","null","undefined","new","this"];
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        // comment //
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i+1] == b'/' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            job.append(&text[start..i], 0.0, comment.clone());
+            continue;
+        }
+        // strings
+        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
+            let quote = bytes[i] as char;
+            let start = i;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                let ch = text[i..].chars().next().unwrap_or('\0');
+                let ch_len = ch.len_utf8();
+                if esc { esc = false; i += ch_len; continue; }
+                if ch == '\\' { esc = true; i += ch_len; continue; }
+                i += ch_len;
+                if ch == quote { break; }
+                if quote != '`' && ch == '\n' { break; }
+            }
+            job.append(&text[start..i], 0.0, stringc.clone());
+            continue;
+        }
+        // number
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        if ch.is_ascii_digit() {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let c = text[i..].chars().next().unwrap_or('\0');
+                if c.is_ascii_alphanumeric() || c == '.' || c == '_' { i += c.len_utf8(); } else { break; }
+            }
+            job.append(&text[start..i], 0.0, numc.clone());
+            continue;
+        }
+        // identifier / keyword
+        if ch.is_alphabetic() || ch == '_' || ch == '$' {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let c = text[i..].chars().next().unwrap_or('\0');
+                if c.is_alphanumeric() || c == '_' || c == '$' { i += c.len_utf8(); } else { break; }
+            }
+            let token = &text[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+            let is_call = j < bytes.len() && bytes[j] == b'(';
+            if keywords.contains(&token) {
+                job.append(token, 0.0, keyw.clone());
+            } else if is_call || token.starts_with("ServerEvents") || token.starts_with("StartupEvents") || token.starts_with("ClientEvents") {
+                job.append(token, 0.0, callc.clone());
+            } else {
+                job.append(token, 0.0, font.clone());
+            }
+            continue;
+        }
+        // other
+        let len = ch.len_utf8();
+        job.append(&text[i..i+len], 0.0, font.clone());
+        i += len;
+    }
+    ui.fonts(|f| f.layout_job(job))
 }
 
 pub struct PackBenchApp {
@@ -1048,7 +1376,7 @@ impl PackBenchApp {
                 ui.label(format!("Root: {}", proj.root.display()));
             }
             ui.separator();
-            let label = if self.show_kubejs_code { "Hide code" } else { "Show code" };
+            let label = if self.show_kubejs_code { "Show visual builder" } else { "Show code editor" };
             if ui.button(label).clicked() { self.show_kubejs_code = !self.show_kubejs_code; }
         });
         ui.separator();
@@ -1162,63 +1490,106 @@ impl PackBenchApp {
             ui.separator();
 
             if self.show_kubejs_code {
-                // Slim VSCode-like editor view
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Snippets:");
-                    if ui.button("Recipe event").clicked() { self.insert_snippet(SNIPPET_RECIPE_EVENT); }
-                    if ui.button("Shaped").clicked() { self.insert_snippet(SNIPPET_SHAPED); }
-                    if ui.button("Shapeless").clicked() { self.insert_snippet(SNIPPET_SHAPELESS); }
-                    if ui.button("Smelting").clicked() { self.insert_snippet(SNIPPET_SMELTING); }
-                    if ui.button("Remove").clicked() { self.insert_snippet(SNIPPET_REMOVE); }
-                    if ui.button("Startup item").clicked() { self.insert_snippet(SNIPPET_STARTUP_ITEM); }
-                });
-                ui.separator();
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.monospace("EXPLORER");
-                        ui.separator();
-                        ui.label(egui::RichText::new(&selected_name).monospace());
-                        if self.script_dirty { ui.colored_label(egui::Color32::YELLOW, "●"); }
-                    });
-                    ui.separator();
-                    let line_count = self.script_text.lines().count().max(1);
-                    let info = format!("Lines: {}   Chars: {}   (slim code editor)", line_count, self.script_text.chars().count());
-                    ui.small(info);
-                    let _ = &selected_name;
-                    egui::ScrollArea::both().auto_shrink([false,false]).id_salt("kube_code_editor").show(ui, |ui| {
-                        let response = ui.add(
-                            egui::TextEdit::multiline(&mut self.script_text)
-                                .font(egui::TextStyle::Monospace)
-                                .code_editor()
-                                .desired_width(f32::INFINITY)
-                                .lock_focus(true)
-                                .desired_rows(34)
-                        );
-                        if response.changed() { self.script_dirty = true; }
-                    });
-                });
+                self.ui_kubejs_code_editor(ui, &selected_name);
             } else {
-                // Visual drag/drop-style builder (no-code first)
                 self.ui_kubejs_builder(ui);
             }
         });
     }
 
+    fn ui_kubejs_code_editor(&mut self, ui: &mut egui::Ui, selected_name: &str) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Snippets:");
+            if ui.button("Recipe event").clicked() { self.insert_snippet(SNIPPET_RECIPE_EVENT); }
+            if ui.button("Shaped").clicked() { self.insert_snippet(SNIPPET_SHAPED); }
+            if ui.button("Shapeless").clicked() { self.insert_snippet(SNIPPET_SHAPELESS); }
+            if ui.button("Smelting").clicked() { self.insert_snippet(SNIPPET_SMELTING); }
+            if ui.button("Remove").clicked() { self.insert_snippet(SNIPPET_REMOVE); }
+            if ui.button("Startup item").clicked() { self.insert_snippet(SNIPPET_STARTUP_ITEM); }
+        });
+        ui.separator();
+
+        let diagnostics = analyze_kube_script(&self.script_text);
+        let error_count = diagnostics.iter().filter(|d| d.level == "error").count();
+        let warn_count = diagnostics.iter().filter(|d| d.level == "warn").count();
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.monospace("EDITOR");
+                ui.separator();
+                ui.label(egui::RichText::new(selected_name).monospace());
+                if self.script_dirty { ui.colored_label(egui::Color32::YELLOW, "●"); }
+                ui.separator();
+                let line_count = self.script_text.lines().count().max(1);
+                ui.small(format!("Lines: {}   Chars: {}", line_count, self.script_text.chars().count()));
+                if error_count > 0 {
+                    ui.colored_label(egui::Color32::from_rgb(255, 120, 120), format!("{} error(s)", error_count));
+                } else if warn_count > 0 {
+                    ui.colored_label(egui::Color32::from_rgb(255, 210, 120), format!("{} warning(s)", warn_count));
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(120, 220, 140), "basic checks OK");
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::both().auto_shrink([false, false]).id_salt("kube_code_editor").max_height(360.0).show(ui, |ui| {
+                let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| kubejs_syntax_layouter(ui, text, wrap_width);
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut self.script_text)
+                        .font(egui::TextStyle::Monospace)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .lock_focus(true)
+                        .desired_rows(24)
+                        .layouter(&mut layouter)
+                );
+                if response.changed() { self.script_dirty = true; }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Basic checker").strong());
+        ui.small("Lightweight checks (brackets/strings/common KubeJS wrapper hints). Not a full JavaScript parser.");
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("kube_diag_scroll").max_height(140.0).show(ui, |ui| {
+                for d in diagnostics {
+                    let prefix = match d.level { "error" => "ERROR", "warn" => "WARN", _ => "OK" };
+                    let color = match d.level {
+                        "error" => egui::Color32::from_rgb(255, 120, 120),
+                        "warn" => egui::Color32::from_rgb(255, 210, 120),
+                        _ => egui::Color32::from_rgb(120, 220, 140),
+                    };
+                    let line = if d.line > 0 { format!("line {}: ", d.line) } else { String::new() };
+                    ui.colored_label(color, format!("[{}] {}{}", prefix, line, d.message));
+                }
+            });
+        });
+    }
+
     fn ui_kubejs_builder(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Visual recipe builder (drag/drop-style blocks)").strong());
-        ui.small("Build recipes as blocks, reorder with Up/Down, then generate/insert into the script. Use 'Show code' for the slim VSCode-like editor.");
+        ui.label(egui::RichText::new("Visual recipe builder (drag-and-drop blocks)").strong());
+        ui.small("Drag a recipe type from the palette into the builder, or click Add. Drag block handles to reorder. Each recipe type has its own fields.");
         ui.add_space(4.0);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Add block:");
-            if ui.button("+ Shaped").clicked() { self.kube_builder_blocks.push(KubeBlock { kind: KubeBlockKind::Shaped, output: "modid:output_item".into(), input: String::new(), pattern: ["AAA".into()," B ".into()," A ".into()], keys: "A=minecraft:stone,B=minecraft:stick".into(), custom: String::new() }); }
-            if ui.button("+ Shapeless").clicked() { self.kube_builder_blocks.push(KubeBlock { kind: KubeBlockKind::Shapeless, output: "modid:output_item".into(), input: "minecraft:stone,minecraft:stick".into(), pattern: ["".into(),"".into(),"".into()], keys: String::new(), custom: String::new() }); }
-            if ui.button("+ Smelting").clicked() { self.kube_builder_blocks.push(KubeBlock { kind: KubeBlockKind::Smelting, output: "modid:output_item".into(), input: "modid:input_item".into(), pattern: ["".into(),"".into(),"".into()], keys: String::new(), custom: String::new() }); }
-            if ui.button("+ Blasting").clicked() { self.kube_builder_blocks.push(KubeBlock { kind: KubeBlockKind::Blasting, output: "modid:output_item".into(), input: "modid:input_item".into(), pattern: ["".into(),"".into(),"".into()], keys: String::new(), custom: String::new() }); }
-            if ui.button("+ Remove output").clicked() { self.kube_builder_blocks.push(KubeBlock { kind: KubeBlockKind::RemoveOutput, output: "modid:item".into(), input: String::new(), pattern: ["".into(),"".into(),"".into()], keys: String::new(), custom: String::new() }); }
-            if ui.button("+ Remove mod").clicked() { self.kube_builder_blocks.push(KubeBlock { kind: KubeBlockKind::RemoveMod, output: String::new(), input: "modid".into(), pattern: ["".into(),"".into(),"".into()], keys: String::new(), custom: String::new() }); }
-            if ui.button("+ Custom JS").clicked() { self.kube_builder_blocks.push(KubeBlock { kind: KubeBlockKind::Custom, output: String::new(), input: String::new(), pattern: ["".into(),"".into(),"".into()], keys: String::new(), custom: "  // custom code here\n".into() }); }
+        let mut add_kind: Option<KubeBlockKind> = None;
+        let mut palette_drag_kind: Option<KubeBlockKind> = None;
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Recipe palette").strong());
+            ui.small("Drag a card into the builder area below, or click it to add.");
+            ui.horizontal_wrapped(|ui| {
+                for kind in KubeBlockKind::palette() {
+                    let id = ui.make_persistent_id(("kube_palette", kind.label()));
+                    let resp = ui.dnd_drag_source(id, kind.clone(), |ui| {
+                        let _ = ui.add(egui::Button::new(kind.label()).min_size(egui::vec2(130.0, 28.0)));
+                    }).response;
+                    if resp.clicked() { add_kind = Some(kind.clone()); }
+                    if resp.dragged() { palette_drag_kind = Some(kind.clone()); }
+                    resp.on_hover_text("Drag into builder or click to add");
+                }
+            });
         });
+
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Generate script").clicked() {
                 self.kube_builder_output = generate_kube_script(&self.kube_builder_blocks);
@@ -1235,78 +1606,243 @@ impl PackBenchApp {
                 self.script_dirty = true;
                 self.status = "Replaced editor content with generated builder script.".into();
             }
+            if ui.button("Copy generated").clicked() {
+                let out = generate_kube_script(&self.kube_builder_blocks);
+                ui.ctx().copy_text(out);
+                self.status = "Copied generated KubeJS script.".into();
+            }
             if ui.button("Clear blocks").clicked() { self.kube_builder_blocks.clear(); self.kube_selected_block = None; }
         });
+
+        if let Some(kind) = add_kind {
+            self.kube_builder_blocks.push(KubeBlock::new(kind));
+        }
+
         ui.separator();
 
         let mut move_up: Option<usize> = None;
         let mut move_down: Option<usize> = None;
         let mut delete_idx: Option<usize> = None;
         let mut duplicate_idx: Option<usize> = None;
+        let mut drop_insert: Option<(usize, KubeBlock)> = None;
+        let mut drag_reorder: Option<(usize, usize)> = None; // from, to
 
-        egui::ScrollArea::vertical().auto_shrink([false,false]).id_salt("kube_builder_scroll").show(ui, |ui| {
-            if self.kube_builder_blocks.is_empty() {
-                ui.label("No blocks yet. Add a block above.");
-            }
-            let mut i = 0usize;
-            while i < self.kube_builder_blocks.len() {
-                let block_title = self.kube_builder_blocks[i].title().to_string();
-                let selected = self.kube_selected_block == Some(i);
-                let header = format!("{}  #{}", block_title, i + 1);
-                egui::Frame::group(ui.style()).stroke(if selected { egui::Stroke::new(1.0, egui::Color32::from_rgb(120,200,255)) } else { egui::Stroke::new(1.0, egui::Color32::from_gray(70)) }).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(selected, egui::RichText::new(&header).strong()).clicked() { self.kube_selected_block = Some(i); }
-                        if ui.small_button("Up").clicked() { move_up = Some(i); }
-                        if ui.small_button("Down").clicked() { move_down = Some(i); }
-                        if ui.small_button("Duplicate").clicked() { duplicate_idx = Some(i); }
-                        if ui.small_button("Delete").clicked() { delete_idx = Some(i); }
-                    });
-                    ui.small("Tip: reorder blocks with Up/Down (drag/drop-style ordering).");
-                    let b = &mut self.kube_builder_blocks[i];
-                    match b.kind {
-                        KubeBlockKind::Shaped => {
-                            egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                ui.label("Row 1"); ui.text_edit_singleline(&mut b.pattern[0]); ui.end_row();
-                                ui.label("Row 2"); ui.text_edit_singleline(&mut b.pattern[1]); ui.end_row();
-                                ui.label("Row 3"); ui.text_edit_singleline(&mut b.pattern[2]); ui.end_row();
-                                ui.label("Keys (A=item,B=item)"); ui.text_edit_singleline(&mut b.keys); ui.end_row();
-                            });
-                        }
-                        KubeBlockKind::Shapeless => {
-                            egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                ui.label("Inputs (comma separated)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                            });
-                        }
-                        KubeBlockKind::Smelting | KubeBlockKind::Blasting => {
-                            egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                ui.label("Input"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                                ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                            });
-                        }
-                        KubeBlockKind::RemoveOutput => {
-                            egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                ui.label("Output item/modid:item"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                            });
-                        }
-                        KubeBlockKind::RemoveMod => {
-                            egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                ui.label("Mod id"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                            });
-                        }
-                        KubeBlockKind::Custom | KubeBlockKind::RecipeEvent => {
-                            ui.label("Custom JS block:");
-                            ui.add(egui::TextEdit::multiline(&mut b.custom).font(egui::TextStyle::Monospace).desired_rows(4).desired_width(f32::INFINITY));
+        let builder_frame = egui::Frame::group(ui.style()).inner_margin(8.0);
+        builder_frame.show(ui, |ui| {
+            ui.label(egui::RichText::new("Recipe builder").strong());
+            ui.small("Drop palette recipes here. Reorder blocks by dragging the ☰ handle.");
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("kube_builder_scroll").show(ui, |ui| {
+                if self.kube_builder_blocks.is_empty() {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 80.0), egui::Sense::hover());
+                    ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Inside);
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Drop a recipe block here", egui::FontId::proportional(16.0), egui::Color32::from_gray(150));
+                    if resp.hovered() {
+                        if let Some(kind) = palette_drag_kind.clone() {
+                            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_palette_drop_kind"), kind));
                         }
                     }
-                    ui.small("Generated:");
-                    ui.code(b.to_js());
-                });
-                ui.add_space(4.0);
-                i += 1;
-            }
+                }
+
+                let mut i = 0usize;
+                while i < self.kube_builder_blocks.len() {
+                    let block_title = self.kube_builder_blocks[i].title().to_string();
+                    let selected = self.kube_selected_block == Some(i);
+                    let block_id = ui.make_persistent_id(("kube_block", i, block_title.clone()));
+
+                    // Drop target before block
+                    let drop_resp = ui.interact(ui.available_rect_before_wrap().shrink2(egui::vec2(0.0, 0.0)), ui.make_persistent_id(("kube_drop_before", i)), egui::Sense::hover());
+                    let _ = drop_resp;
+
+                    let mut frame = egui::Frame::group(ui.style());
+                    frame = frame.stroke(if selected { egui::Stroke::new(1.0, egui::Color32::from_rgb(120,200,255)) } else { egui::Stroke::new(1.0, egui::Color32::from_gray(70)) });
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // drag handle
+                            let handle = ui.add(egui::Label::new(egui::RichText::new("☰").strong()).sense(egui::Sense::drag()));
+                            if handle.drag_started() {
+                                ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_drag_from"), i));
+                            }
+                            if handle.dragged() {
+                                ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_drag_from"), i));
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
+                            handle.on_hover_text("Drag to reorder");
+
+                            if ui.selectable_label(selected, egui::RichText::new(format!("{}  #{}", block_title, i + 1)).strong()).clicked() {
+                                self.kube_selected_block = Some(i);
+                            }
+                            if ui.small_button("Up").clicked() { move_up = Some(i); }
+                            if ui.small_button("Down").clicked() { move_down = Some(i); }
+                            if ui.small_button("Duplicate").clicked() { duplicate_idx = Some(i); }
+                            if ui.small_button("Delete").clicked() { delete_idx = Some(i); }
+                        });
+
+                        // if dragging over this block, mark as potential target
+                        let block_rect = ui.min_rect();
+                        if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                            if block_rect.expand(4.0).contains(pointer) {
+                                if ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_from"))).is_some() {
+                                    ui.painter().rect_stroke(block_rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(120,200,255)), egui::StrokeKind::Inside);
+                                    ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_drag_to"), i));
+                                }
+                                if ui.ctx().memory(|m| m.data.get_temp::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"))).is_some() {
+                                    ui.painter().rect_stroke(block_rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(120,220,140)), egui::StrokeKind::Inside);
+                                    ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_palette_drop_index"), i));
+                                }
+                            }
+                        }
+
+                        let b = &mut self.kube_builder_blocks[i];
+                        match b.kind.clone() {
+                            KubeBlockKind::Shaped => {
+                                ui.small("3x3 crafting grid. Use one-letter keys and map them to item IDs.");
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
+                                    ui.label("Row 1"); ui.text_edit_singleline(&mut b.pattern[0]); ui.end_row();
+                                    ui.label("Row 2"); ui.text_edit_singleline(&mut b.pattern[1]); ui.end_row();
+                                    ui.label("Row 3"); ui.text_edit_singleline(&mut b.pattern[2]); ui.end_row();
+                                    ui.label("Keys (A=item,B=item)"); ui.text_edit_singleline(&mut b.keys); ui.end_row();
+                                });
+                                // small visual preview
+                                ui.horizontal(|ui| {
+                                    ui.label("Preview:");
+                                    egui::Grid::new(format!("kube_shape_preview_{}", i)).spacing([2.0,2.0]).show(ui, |ui| {
+                                        for r in 0..3 {
+                                            for c in 0..3 {
+                                                let ch = b.pattern[r].chars().nth(c).unwrap_or(' ');
+                                                let txt = if ch == ' ' { ".".to_string() } else { ch.to_string() };
+                                                ui.add_sized([24.0, 24.0], egui::Label::new(egui::RichText::new(txt).monospace()).sense(egui::Sense::hover()));
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                });
+                            }
+                            KubeBlockKind::Shapeless => {
+                                ui.small("Comma-separated input item IDs.");
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
+                                    ui.label("Inputs (comma separated)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
+                                });
+                            }
+                            KubeBlockKind::Smelting | KubeBlockKind::Blasting | KubeBlockKind::Smoking | KubeBlockKind::CampfireCooking | KubeBlockKind::Stonecutting => {
+                                ui.small("Cooking/processing recipe: one input -> one output.");
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Input"); ui.text_edit_singleline(&mut b.input); ui.end_row();
+                                    ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
+                                });
+                            }
+                            KubeBlockKind::SmithingTransform => {
+                                ui.small("Smithing transform: template, base, addition -> result.");
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Template"); ui.text_edit_singleline(&mut b.input); ui.end_row();
+                                    ui.label("Base,Addition (comma separated)"); ui.text_edit_singleline(&mut b.input2); ui.end_row();
+                                    ui.label("Result"); ui.text_edit_singleline(&mut b.output); ui.end_row();
+                                });
+                            }
+                            KubeBlockKind::RemoveOutput => {
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Output filter (modid:item)"); ui.text_edit_singleline(&mut b.output); ui.end_row();
+                                });
+                            }
+                            KubeBlockKind::RemoveInput => {
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Input filter (modid:item)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
+                                });
+                            }
+                            KubeBlockKind::RemoveMod => {
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Mod id"); ui.text_edit_singleline(&mut b.input); ui.end_row();
+                                });
+                            }
+                            KubeBlockKind::ReplaceInput => {
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Old input (to replace)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
+                                    ui.label("New input"); ui.text_edit_singleline(&mut b.output); ui.end_row();
+                                });
+                            }
+                            KubeBlockKind::ReplaceOutput => {
+                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
+                                    ui.label("Old output (to replace)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
+                                    ui.label("New output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
+                                });
+                            }
+                            KubeBlockKind::Custom => {
+                                ui.label("Custom JS (inserted inside ServerEvents.recipes callback):");
+                                ui.add(egui::TextEdit::multiline(&mut b.custom).font(egui::TextStyle::Monospace).desired_rows(5).desired_width(f32::INFINITY).code_editor());
+                            }
+                        }
+
+                        let issues = b.validate();
+                        if issues.is_empty() {
+                            ui.small(egui::RichText::new("Validation: OK").color(egui::Color32::from_rgb(120, 220, 140)));
+                        } else {
+                            for issue in issues {
+                                ui.small(egui::RichText::new(format!("Validation: {}", issue)).color(egui::Color32::from_rgb(255, 200, 120)));
+                            }
+                        }
+
+                        ui.collapsing("Generated JS", |ui| {
+                            ui.code(b.to_js());
+                        });
+                    });
+                    ui.add_space(4.0);
+                    i += 1;
+                }
+
+                // end drop zone
+                let (end_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
+                if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                    if end_rect.expand(4.0).contains(pointer) {
+                        if ui.ctx().memory(|m| m.data.get_temp::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"))).is_some() {
+                            ui.painter().rect_stroke(end_rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(120,220,140)), egui::StrokeKind::Inside);
+                            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_palette_drop_index"), self.kube_builder_blocks.len()));
+                        }
+                        if ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_from"))).is_some() {
+                            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_drag_to"), self.kube_builder_blocks.len().saturating_sub(1)));
+                        }
+                    }
+                }
+            });
         });
+
+        // handle palette drop on release
+        let pointer_released = ui.input(|inp| inp.pointer.any_released());
+        if pointer_released {
+            if let Some(kind) = ui.ctx().memory(|m| m.data.get_temp::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"))) {
+                let idx = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_palette_drop_index"))).unwrap_or(self.kube_builder_blocks.len());
+                let idx = idx.min(self.kube_builder_blocks.len());
+                self.kube_builder_blocks.insert(idx, KubeBlock::new(kind));
+                self.kube_selected_block = Some(idx);
+                self.status = "Added recipe block from palette.".into();
+            }
+            if let Some(from) = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_from"))) {
+                if let Some(to) = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_to"))) {
+                    if from != to && from < self.kube_builder_blocks.len() {
+                        let block = self.kube_builder_blocks.remove(from);
+                        let mut insert_at = to.min(self.kube_builder_blocks.len());
+                        if from < insert_at && insert_at > 0 { insert_at -= 1; }
+                        let insert_at = insert_at.min(self.kube_builder_blocks.len());
+                        self.kube_builder_blocks.insert(insert_at, block);
+                        self.kube_selected_block = Some(insert_at);
+                    }
+                }
+            }
+            ui.ctx().memory_mut(|m| {
+                m.data.remove::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"));
+                m.data.remove::<usize>(egui::Id::new("kube_palette_drop_index"));
+                m.data.remove::<usize>(egui::Id::new("kube_drag_from"));
+                m.data.remove::<usize>(egui::Id::new("kube_drag_to"));
+            });
+        } else {
+            // keep drag kind alive while dragging
+            if let Some(kind) = palette_drag_kind {
+                ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_palette_drop_kind"), kind));
+            } else if !ui.input(|inp| inp.pointer.any_down()) {
+                ui.ctx().memory_mut(|m| m.data.remove::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind")));
+            }
+        }
 
         if let Some(idx) = move_up { if idx > 0 && idx < self.kube_builder_blocks.len() { self.kube_builder_blocks.swap(idx, idx-1); self.kube_selected_block = Some(idx-1); } }
         if let Some(idx) = move_down { if idx + 1 < self.kube_builder_blocks.len() { self.kube_builder_blocks.swap(idx, idx+1); self.kube_selected_block = Some(idx+1); } }
@@ -1322,7 +1858,6 @@ impl PackBenchApp {
         if !self.script_text.ends_with('\n') { self.script_text.push('\n'); }
         self.script_dirty = true;
     }
-
     fn ui_quests(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("FTBQuests Workspace");
