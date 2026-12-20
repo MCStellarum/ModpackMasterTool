@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Drag-and-drop KubeJS recipe builder palette with per-recipe-type fields (shaped, shapeless, cooking variants, stonecutting, smithing, remove/replace operations, custom JS).
+- Syntax-highlighted KubeJS code editor with a basic checker for bracket/string/wrapper issues.
+
 ### Fixed
 
 - Fix default Modrinth App profile folder detection on Linux, Windows, and macOS, including Flatpak and XDG data-home locations; keep legacy `com.modrinth.theseus` paths as fallback.
