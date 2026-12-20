@@ -34,6 +34,7 @@ use crate::kubejs::scan::scan_kubejs;
 use crate::modpack::jar::{scan_mods_dir, JarModInfo};
 use crate::modpack::modlist::{parse_modlist_html, ModEntry};
 use crate::modpack::index::{ModIndex, ModSort};
+use crate::modpack::db::ModCacheDb;
 use crate::modpack::Modpack;
 use crate::quests::loader::{load_quests_dir, save_quest_file};
 use crate::quests::model::{self, summarize_quests, QuestFile, QuestFileKind};
@@ -894,8 +895,11 @@ pub struct PackBenchApp {
     mod_detail_filter: String,
     mod_detail_tab: String,
     selected_mod_id: Option<String>,
+    selected_mod_namespace: Option<String>,
     item_filter: String,
     group_by_namespace: bool,
+    mod_scan_db: Option<ModCacheDb>,
+    mod_scan_status: String,
 
     // Quest art assets
     quest_asset_filter: String,
@@ -1047,8 +1051,11 @@ impl PackBenchApp {
             mod_detail_filter: String::new(),
             mod_detail_tab: "items".to_string(),
             selected_mod_id: None,
+            selected_mod_namespace: None,
             item_filter: String::new(),
             group_by_namespace: true,
+            mod_scan_db: ModCacheDb::open_default().ok(),
+            mod_scan_status: String::new(),
             quest_asset_filter: String::new(),
             app_state: AppState::load(),
             icon_texture_cache: std::collections::HashMap::new(),
@@ -1128,6 +1135,7 @@ impl PackBenchApp {
             self.icon_jobs_queued.clear();
             self.icon_loading_total = 0;
             self.icon_loading_done = 0;
+            self.enrich_mod_index_from_cache(false);
 
             self.modpack = Some(mp.clone());
             self.app_state.last_modpack_path = self.modpack_path_input.trim().trim_matches('"').to_string();
@@ -1141,6 +1149,111 @@ impl PackBenchApp {
         })();
         self.is_loading_modpack = false;
         res
+    }
+
+    fn enrich_mod_index_from_cache(&mut self, force_scan_missing: bool) {
+        let db_path = self.mod_scan_db.as_ref().map(|d| d.path.display().to_string()).unwrap_or_else(|| "(no db)".to_string());
+        let mut scans: Vec<crate::modpack::db::CachedJarScan> = Vec::new();
+        let mut scanned = 0usize;
+        let mut cached = 0usize;
+        let mut errors = 0usize;
+
+        let jar_mods = self.jar_mods.clone();
+        if let Some(db) = self.mod_scan_db.as_ref() {
+            for jar in &jar_mods {
+                let mod_id = jar.mod_id.clone().or_else(|| jar.name.clone()).unwrap_or_else(|| jar.jar_path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown").to_string());
+                let fp = match crate::modpack::db::ModCacheDb::fingerprint_for_path(&jar.jar_path) {
+                    Ok(v) => v,
+                    Err(_) => { errors += 1; continue; }
+                };
+                let mut scan = match db.get_cached_scan(&fp) {
+                    Ok(Some(v)) => { cached += 1; v }
+                    Ok(None) if force_scan_missing => {
+                        match crate::modpack::jar_scan::scan_jar_contents(&jar.jar_path, &mod_id) {
+                            Ok(mut v) => { if v.mod_id.is_empty() { v.mod_id = mod_id.clone(); } if db.store_scan(&fp, &jar.jar_path, jar, &v).is_err() { errors += 1; } scanned += 1; v }
+                            Err(_) => { errors += 1; continue; }
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(_) => { errors += 1; continue; }
+                };
+                if scan.mod_id.is_empty() { scan.mod_id = mod_id.clone(); }
+                scans.push(scan);
+            }
+        } else {
+            self.mod_scan_status = "Cache DB unavailable.".into();
+            return;
+        }
+
+        for scan in &scans { self.apply_cached_scan_to_index(scan); }
+        self.mod_index.rebuild_from_current();
+        self.mod_scan_status = format!("Mod cache: {} from cache, {} scanned now, {} errors. DB: {}", cached, scanned, errors, db_path);
+    }
+
+    fn force_rescan_selected_mod(&mut self) {
+        let Some(sel) = self.mod_detail_id.clone().or(self.selected_mod_id.clone()) else {
+            self.mod_scan_status = "Select a mod first (Details/Open items).".into();
+            return;
+        };
+        let target = sel.to_lowercase();
+        let mut did = false;
+        let mut scans: Vec<crate::modpack::db::CachedJarScan> = Vec::new();
+        let mut err: Option<String> = None;
+        let jar_mods = self.jar_mods.clone();
+
+        if let Some(db) = self.mod_scan_db.as_ref() {
+            for jar in &jar_mods {
+                let mod_id = jar.mod_id.clone().or_else(|| jar.name.clone()).unwrap_or_default().to_lowercase();
+                let jar_name = jar.jar_path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                if mod_id != target && !mod_id.contains(&target) && !jar_name.contains(&target) { continue; }
+                let fp = match crate::modpack::db::ModCacheDb::fingerprint_for_path(&jar.jar_path) {
+                    Ok(v) => v, Err(_) => continue
+                };
+                match crate::modpack::jar_scan::scan_jar_contents(&jar.jar_path, &jar.mod_id.clone().unwrap_or_else(|| sel.clone())) {
+                    Ok(mut scan) => {
+                        if scan.mod_id.is_empty() { scan.mod_id = sel.clone(); }
+                        let _ = db.store_scan(&fp, &jar.jar_path, jar, &scan);
+                        scans.push(scan);
+                        did = true;
+                    }
+                    Err(e) => { err = Some(format!("Rescan failed for {}: {e:#}", jar.jar_path.display())); break; }
+                }
+            }
+        } else {
+            self.mod_scan_status = "Cache DB unavailable.".into();
+            return;
+        }
+
+        if let Some(e) = err { self.mod_scan_status = e; return; }
+        for scan in &scans { self.apply_cached_scan_to_index(scan); }
+        if did {
+            self.mod_index.rebuild_from_current();
+            self.mod_scan_status = format!("Force rescanned mod '{}' and updated cache.", sel);
+        } else {
+            self.mod_scan_status = format!("No matching jar found for '{}'.", sel);
+        }
+    }
+
+    fn apply_cached_scan_to_index(&mut self, scan: &crate::modpack::db::CachedJarScan) {
+        let mod_id = if scan.mod_id.is_empty() { "unknown".to_string() } else { scan.mod_id.clone() };
+        self.mod_index.namespaces_seen.insert(mod_id.clone());
+        let entry = self.mod_index.items_by_mod.entry(mod_id.clone()).or_default();
+        for id in &scan.item_ids { entry.insert(id.clone()); }
+        for (id, name) in &scan.item_names { self.mod_index.item_names.insert(id.clone(), name.clone()); }
+        for (id, paths) in &scan.item_assets {
+            let e = self.mod_index.item_assets.entry(id.clone()).or_default();
+            for p in paths { if !e.iter().any(|x| x == p) { e.push(p.clone()); } }
+        }
+        // ensure mod record exists
+        if !self.mod_index.by_mod_id.contains_key(&mod_id.to_lowercase()) {
+            self.mod_index.mods.push(crate::modpack::index::ModRecord {
+                mod_id: mod_id.clone(),
+                name: scan.name.clone().unwrap_or_else(|| mod_id.clone()),
+                version: scan.version.clone(),
+                source: crate::modpack::index::ModSource::Jar,
+                ..Default::default()
+            });
+        }
     }
 
     fn persist_instance_library(&mut self) {
@@ -3997,8 +4110,13 @@ impl PackBenchApp {
                     if let Some(html) = &mp.modlist_html { if let Ok(v) = parse_modlist_html(html) { self.mod_entries = v; } }
                     if let Some(mods_dir) = &mp.mods_dir { if let Ok(v) = scan_mods_dir(mods_dir) { self.jar_mods = v; } }
                     self.mod_index = ModIndex::build(&self.mod_entries, &self.jar_mods, mp.kubejs.as_deref());
+                    self.enrich_mod_index_from_cache(false);
                     self.status = "Reloaded mods/jars.".into();
                 }
+            }
+            if ui.button("Scan jars now (cache)").clicked() {
+                self.enrich_mod_index_from_cache(true);
+                self.status = self.mod_scan_status.clone();
             }
             ui.checkbox(&mut self.show_jars, "Show jars table");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4009,6 +4127,9 @@ impl PackBenchApp {
                 });
             });
         });
+        if !self.mod_scan_status.is_empty() {
+            ui.small(&self.mod_scan_status);
+        }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label("Filter:");
@@ -4085,11 +4206,13 @@ impl PackBenchApp {
 
         if let Some(mod_id) = open_items {
             self.selected_mod_id = Some(mod_id.clone());
-            self.mod_detail_id = Some(mod_id);
+            self.selected_mod_namespace = Some(mod_id.clone());
+            self.item_filter.clear();
             self.tab = Tab::Items;
         }
         if let Some(mod_id) = open_mod {
-            self.mod_detail_id = Some(mod_id);
+            self.mod_detail_id = Some(mod_id.clone());
+            self.selected_mod_id = Some(mod_id);
             self.mod_detail_tab = "items".into();
             self.mod_detail_filter.clear();
         }
@@ -4153,8 +4276,12 @@ impl PackBenchApp {
                     ui.selectable_value(&mut self.mod_detail_tab, "fluids".to_string(), format!("Fluids ({})", fluids.len()));
                     ui.selectable_value(&mut self.mod_detail_tab, "textures".to_string(), "Textures");
                     if ui.button("Open in Items tab").clicked() { jump_to_items = true; }
+                    if ui.button("Force rescan this mod").clicked() { self.force_rescan_selected_mod(); }
                     if ui.button("Close").clicked() { close = true; }
                 });
+                if !self.mod_scan_status.is_empty() {
+                    ui.small(&self.mod_scan_status);
+                }
                 ui.separator();
 
                 match self.mod_detail_tab.as_str() {
@@ -4188,6 +4315,8 @@ impl PackBenchApp {
 
         if jump_to_items {
             self.selected_mod_id = Some(mod_id.clone());
+            self.selected_mod_namespace = Some(mod_id.clone());
+            self.item_filter.clear();
             self.tab = Tab::Items;
         }
         if close || !open {
@@ -4235,6 +4364,7 @@ impl PackBenchApp {
                 let mut all_selected = self.selected_mod_id.is_none();
                 if ui.selectable_label(all_selected, format!("All ({})", mod_ids.len())).clicked() {
                     self.selected_mod_id = None;
+                    self.selected_mod_namespace = None;
                 }
                 for ns in &mod_ids {
                     let count = self.mod_index.items_by_mod.get(ns).map(|s| s.len()).unwrap_or(0);
@@ -4243,9 +4373,10 @@ impl PackBenchApp {
                     } else {
                         format!("{} ({})", ns, count)
                     };
-                    let selected = self.selected_mod_id.as_deref() == Some(ns.as_str());
+                    let selected = self.selected_mod_id.as_deref() == Some(ns.as_str()) || self.selected_mod_namespace.as_deref() == Some(ns.as_str());
                     if ui.selectable_label(selected, label).clicked() {
                         self.selected_mod_id = Some(ns.clone());
+                        self.selected_mod_namespace = Some(ns.clone());
                     }
                 }
             });
@@ -4257,14 +4388,14 @@ impl PackBenchApp {
                 ui.text_edit_singleline(&mut self.item_filter);
                 if let Some(sel) = &self.selected_mod_id {
                     ui.label(format!("Group: {}", sel));
-                    if ui.button("Clear group").clicked() { self.selected_mod_id = None; }
+                    if ui.button("Clear group").clicked() { self.selected_mod_id = None; self.selected_mod_namespace = None; }
                 }
             });
             ui.separator();
 
             let filter = self.item_filter.to_lowercase();
-            let show_mods: Vec<String> = if let Some(sel) = &self.selected_mod_id {
-                vec![sel.clone()]
+            let show_mods: Vec<String> = if let Some(sel) = &self.selected_mod_namespace.as_ref().or(self.selected_mod_id.as_ref()) {
+                vec![sel.to_string()]
             } else {
                 mod_ids.clone()
             };

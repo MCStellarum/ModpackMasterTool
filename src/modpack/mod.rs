@@ -1,6 +1,8 @@
 pub mod modlist;
 pub mod jar;
 pub mod index;
+pub mod db;
+pub mod jar_scan;
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};

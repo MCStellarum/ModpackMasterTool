@@ -47,6 +47,19 @@ pub enum ModSource {
 }
 
 impl ModIndex {
+    pub fn rebuild_from_current(&mut self) {
+        self.by_mod_id.clear();
+        // ensure records for namespaces
+        let namespaces: Vec<String> = self.items_by_mod.keys().cloned().collect();
+        for ns in namespaces {
+            if !self.by_mod_id.contains_key(&ns.to_lowercase()) && !self.mods.iter().any(|m| m.mod_id.eq_ignore_ascii_case(&ns)) {
+                self.mods.push(ModRecord { mod_id: ns.clone(), name: ns.clone(), source: ModSource::Unknown, ..Default::default() });
+            }
+        }
+        self.refresh_counts();
+        self.mods.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.mod_id.cmp(&b.mod_id)));
+        self.rebuild_map();
+    }
     pub fn build(
         mod_entries: &[ModEntry],
         jar_mods: &[JarModInfo],
@@ -354,6 +367,7 @@ pub fn classify_asset_kind(id: &str) -> &'static str {
     if s.contains("block/") { return "block"; }
     "item"
 }
+
 
 fn lang_key_to_id(key: &str) -> Option<String> {
     // common forms: item.kubejs.my_item, block.kubejs.my_block, item.modid.name
