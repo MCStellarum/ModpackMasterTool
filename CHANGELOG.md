@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Undo/redo history for KubeJS script and builder edits, with configurable undo depth and action-log retention.
 - Script-to-builder parsing so existing recipe scripts populate visual blocks (unsupported/modded calls fall back to editable custom JS blocks).
 
+### Changed
+
+- Make dashboard instance panels resizable and wider; add per-page "View" toggles to show/hide major UI panels.
+
 ### Fixed
 
 - Fix default Modrinth App profile folder detection on Linux, Windows, and macOS, including Flatpak and XDG data-home locations; keep legacy `com.modrinth.theseus` paths as fallback.
