@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Syntax-highlighted KubeJS code editor with a basic checker for bracket/string/wrapper issues.
 - Undo/redo history for KubeJS script and builder edits, with configurable undo depth and action-log retention.
 - Script-to-builder parsing so existing recipe scripts populate visual blocks (unsupported/modded calls fall back to editable custom JS blocks).
+- Mods browser sorting options (name, ID, source, items, blocks, fluids, textures, version) and a mod details popup with Items/Blocks/Fluids/Textures views.
 
 ### Changed
 
