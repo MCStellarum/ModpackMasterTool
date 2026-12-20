@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Drag-and-drop KubeJS recipe builder palette with per-recipe-type fields (shaped, shapeless, cooking variants, stonecutting, smithing, remove/replace operations, custom JS).
 - Syntax-highlighted KubeJS code editor with a basic checker for bracket/string/wrapper issues.
+- Undo/redo history for KubeJS script and builder edits, with configurable undo depth and action-log retention.
+- Script-to-builder parsing so existing recipe scripts populate visual blocks (unsupported/modded calls fall back to editable custom JS blocks).
 
 ### Fixed
 
