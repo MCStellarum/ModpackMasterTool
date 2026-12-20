@@ -411,8 +411,9 @@ mod tests {
 mod tests2 {
     use super::*;
     #[test]
-    fn parse_ae2_addons() {
-        let p = r"C:\Users\Owner\AppData\Roaming\PrismLauncher\instances\Testing Modpack For Quest-KUBE Tool\minecraft\config\ftbquests\quests\chapters\ae2_addons.snbt";
+    #[ignore = "local debug test"]
+    fn parse_local_snbt_file() {
+        let p = std::env::var("KUBEQUEST_TEST_SNBT").expect("set KUBEQUEST_TEST_SNBT to a local .snbt file");
         let text = std::fs::read_to_string(p).unwrap();
         let r = parse(&text);
         if let Err(e) = &r {

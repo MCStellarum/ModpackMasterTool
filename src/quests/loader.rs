@@ -41,15 +41,17 @@ pub fn load_quests_dir(dir: &Path) -> Result<Vec<QuestFile>> {
         }
     }
 
-    // reward_tables
-    let rewards = dir.join("reward_tables");
-    if rewards.exists() {
-        for entry in WalkDir::new(&rewards).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()) {
-            let p = entry.path();
-            if is_quest_file(p) {
-                match load_one(p, QuestFileKind::RewardTable, &lang) {
-                    Ok(qf) => out.push(qf),
-                    Err(e) => eprintln!("Failed to parse {}: {e:#}", p.display()),
+    // reward_tables (also accept singular reward_table)
+    for rewards_dir_name in ["reward_tables", "reward_table"] {
+        let rewards = dir.join(rewards_dir_name);
+        if rewards.exists() {
+            for entry in WalkDir::new(&rewards).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if is_quest_file(p) {
+                    match load_one(p, QuestFileKind::RewardTable, &lang) {
+                        Ok(qf) => out.push(qf),
+                        Err(e) => eprintln!("Failed to parse {}: {e:#}", p.display()),
+                    }
                 }
             }
         }

@@ -2,6 +2,31 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
+fn open_file_location(path: &Path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let target = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            path.parent().unwrap_or(path).to_path_buf()
+        };
+        let _ = open::that(target);
+    }
+}
+
 use crate::instances::{self, AppState, InstanceLibrary, SavedInstance};
 use crate::kubejs::model::{KubeJsProject, ScriptKind};
 use crate::kubejs::scan::scan_kubejs;
@@ -175,6 +200,7 @@ pub struct KubeQuestApp {
     show_quest_map: bool,
     selected_task: Option<usize>,
     selected_reward: Option<usize>,
+    selected_reward_table_entry: Option<usize>,
     allow_lang_key_overwrite: bool,
 
     // Mods
@@ -266,6 +292,7 @@ impl KubeQuestApp {
             show_quest_map: true,
             selected_task: None,
             selected_reward: None,
+            selected_reward_table_entry: None,
             allow_lang_key_overwrite: false,
             mod_entries: Vec::new(),
             jar_mods: Vec::new(),
@@ -1124,6 +1151,13 @@ impl KubeQuestApp {
                         }
                     }
                 }
+                if ui.button("Open file location").clicked() {
+                    if let Some(i) = self.selected_script {
+                        if let Some(s) = proj.scripts.get(i) {
+                            open_file_location(&s.path);
+                        }
+                    }
+                }
             });
             ui.separator();
 
@@ -1361,6 +1395,7 @@ impl KubeQuestApp {
                                                 self.selected_quest = Some(q.index);
                                                 self.selected_task = None;
                                                 self.selected_reward = None;
+                                                self.selected_reward_table_entry = None;
                                                 self.reload_selected_quest_editor();
                                                 self.quest_message.clear();
                                             }
@@ -1374,6 +1409,8 @@ impl KubeQuestApp {
                                 self.selected_quest = None;
                                 self.selected_task = None;
                                 self.selected_reward = None;
+                                self.selected_reward_table_entry = None;
+                                self.selected_quest_image = None;
                                 self.reload_selected_quest_editor();
                                 self.quest_message.clear();
                             }
@@ -1393,6 +1430,7 @@ impl KubeQuestApp {
                                 self.selected_quest = None;
                                 self.selected_task = None;
                                 self.selected_reward = None;
+                                self.selected_reward_table_entry = None;
                                 self.selected_quest_image = None;
                                 self.reload_selected_quest_editor();
                                 self.quest_message.clear();
@@ -1461,6 +1499,9 @@ impl KubeQuestApp {
                 ui.label(egui::RichText::new(qf.display_title()).strong());
                 ui.label(format!("[{}]", qf.format.label()));
                 ui.small(format!("{}", qf.path.display()));
+                if ui.small_button("Open file location").clicked() {
+                    open_file_location(&qf.path);
+                }
             });
             ui.separator();
 
@@ -1470,6 +1511,9 @@ impl KubeQuestApp {
                         ui.label("Filter quests:");
                         ui.text_edit_singleline(&mut self.quest_filter);
                     });
+                    if ui.button("Open quest file location").clicked() {
+                        open_file_location(&qf.path);
+                    }
                     let summaries = crate::quests::model::summarize_quests_with_lang(&qf.root, &qf.lang);
                     let filter = self.quest_filter.to_lowercase();
                     let mut clicked_quest: Option<usize> = None;
@@ -1533,6 +1577,7 @@ impl KubeQuestApp {
                         self.selected_quest = Some(idx);
                         self.selected_task = None;
                         self.selected_reward = None;
+                        self.selected_reward_table_entry = None;
                         self.reload_selected_quest_editor();
                     }
                 }
@@ -1571,6 +1616,11 @@ impl KubeQuestApp {
             return;
         };
         let Some(kind) = self.quest_files.get(qf_idx).map(|f| f.kind.clone()) else { return; };
+
+        if kind == QuestFileKind::RewardTable {
+            self.ui_reward_table_editor(ui);
+            return;
+        }
 
         if kind != QuestFileKind::Chapter {
             let Some(qf) = self.quest_files.get_mut(qf_idx) else { return; };
@@ -1704,6 +1754,253 @@ impl KubeQuestApp {
         ui.separator();
         ui.label(egui::RichText::new("Rewards").strong());
         self.ui_quest_rewards_editor(ui);
+    }
+
+    fn ui_reward_table_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(qf_idx) = self.selected_quest_file else {
+            ui.label("Select a reward table file.");
+            return;
+        };
+        let Some((path, root, format)) = self.quest_files.get(qf_idx).map(|f| (f.path.clone(), f.root.clone(), f.format)) else {
+            return;
+        };
+
+        let mut root = root;
+        let mut changed = false;
+
+        ui.label(egui::RichText::new("Reward table").strong());
+        ui.small(format!("{} [{}]", path.display(), format.label()));
+        ui.add_space(4.0);
+
+        let mut title = root.get_str("title").unwrap_or("").to_string();
+        let mut icon = root.get("icon").map(model::item_display_id).unwrap_or_default();
+        let mut loot_size = root.get_i64("loot_size").unwrap_or(1);
+        let mut hide_tooltip = root.get_bool("hide_tooltip").unwrap_or(false);
+        let mut use_title = root.get_bool("use_title").unwrap_or(false);
+
+        egui::Grid::new("reward_table_fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Title");
+            if ui.text_edit_singleline(&mut title).changed() { changed = true; }
+            ui.end_row();
+            ui.label("Icon");
+            if ui.text_edit_singleline(&mut icon).changed() { changed = true; }
+            ui.end_row();
+            ui.label("Loot size");
+            if ui.add(egui::DragValue::new(&mut loot_size).range(1..=9999)).changed() { changed = true; }
+            ui.end_row();
+            ui.label("Hide tooltip");
+            if ui.checkbox(&mut hide_tooltip, "").changed() { changed = true; }
+            ui.end_row();
+            ui.label("Use title");
+            if ui.checkbox(&mut use_title, "").changed() { changed = true; }
+            ui.end_row();
+        });
+
+        if title.is_empty() { root.remove("title"); } else { root.set("title", snbt::SnbtValue::String(title)); }
+        if icon.is_empty() { root.remove("icon"); } else { root.set("icon", snbt::SnbtValue::String(icon)); }
+        root.set("loot_size", snbt::SnbtValue::Long(loot_size.max(1)));
+        if hide_tooltip { root.set("hide_tooltip", snbt::SnbtValue::Bool(true)); } else { root.remove("hide_tooltip"); }
+        if use_title { root.set("use_title", snbt::SnbtValue::Bool(true)); } else { root.remove("use_title"); }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Rewards / loot entries").strong());
+            if ui.button("+ Item").clicked() {
+                let mut list = root.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+                list.push(default_reward_table_item());
+                self.selected_reward_table_entry = Some(list.len().saturating_sub(1));
+                root.set("rewards", snbt::SnbtValue::List(list));
+                changed = true;
+            }
+            if ui.button("+ XP").clicked() {
+                let mut list = root.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+                list.push(snbt::SnbtValue::Compound(vec![
+                    ("type".into(), snbt::SnbtValue::String("xp".into())),
+                    ("xp".into(), snbt::SnbtValue::Long(10)),
+                ]));
+                self.selected_reward_table_entry = Some(list.len().saturating_sub(1));
+                root.set("rewards", snbt::SnbtValue::List(list));
+                changed = true;
+            }
+            if ui.button("+ Command").clicked() {
+                let mut list = root.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+                list.push(snbt::SnbtValue::Compound(vec![
+                    ("type".into(), snbt::SnbtValue::String("command".into())),
+                    ("command".into(), snbt::SnbtValue::String(String::new())),
+                ]));
+                self.selected_reward_table_entry = Some(list.len().saturating_sub(1));
+                root.set("rewards", snbt::SnbtValue::List(list));
+                changed = true;
+            }
+        });
+
+        let rewards = root.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+        ui.small(format!("{} entr{} (each entry can have weight/count/random_bonus depending on type)", rewards.len(), if rewards.len() == 1 { "y" } else { "ies" }));
+        if rewards.is_empty() {
+            ui.label("No rewards in this table yet.");
+        } else {
+            egui::ScrollArea::vertical().id_salt("reward_table_entries").max_height(180.0).show(ui, |ui| {
+                for (i, r) in rewards.iter().enumerate() {
+                    let selected = self.selected_reward_table_entry == Some(i);
+                    let label = format!("#{} {}", i, model::reward_summary(r));
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.selected_reward_table_entry = Some(i);
+                    }
+                }
+            });
+        }
+
+        let mut delete_idx: Option<usize> = None;
+        let mut move_up: Option<usize> = None;
+        let mut move_down: Option<usize> = None;
+        let selected_idx = self.selected_reward_table_entry.filter(|i| *i < rewards.len());
+        if let Some(ridx) = selected_idx {
+            let reward = rewards[ridx].clone();
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("Entry #{}", ridx)).strong());
+                    if ui.button("Move up").clicked() && ridx > 0 { move_up = Some(ridx); }
+                    if ui.button("Move down").clicked() && ridx + 1 < rewards.len() { move_down = Some(ridx); }
+                    if ui.button("Delete entry").clicked() { delete_idx = Some(ridx); }
+                });
+
+                let mut rtype = reward.get_str("type").unwrap_or("item").to_string();
+                let mut item_id = reward.get("item").map(model::item_display_id).unwrap_or_default();
+                let mut count = reward.get_i64("count").unwrap_or(1);
+                let mut weight = reward.get_f64("weight").unwrap_or(1.0) as f32;
+                let mut random_bonus = reward.get_i64("random_bonus").unwrap_or(0);
+                let mut xp = reward.get_i64("xp").or_else(|| reward.get_i64("xp_levels")).unwrap_or(0);
+                let mut command = reward.get_str("command").unwrap_or("").to_string();
+                let mut table = reward.get_str("table_id").or_else(|| reward.get_str("loot_table")).unwrap_or("").to_string();
+                let mut local_changed = false;
+
+                egui::Grid::new("reward_table_entry_fields").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    ui.label("Type");
+                    egui::ComboBox::from_id_salt("reward_table_entry_type").selected_text(&rtype).show_ui(ui, |ui| {
+                        for opt in ["item", "xp", "xp_levels", "command", "loot", "random", "choice"] {
+                            if ui.selectable_value(&mut rtype, opt.to_string(), opt).clicked() { local_changed = true; }
+                        }
+                    });
+                    ui.end_row();
+
+                    match rtype.as_str() {
+                        "item" => {
+                            ui.label("Item ID");
+                            if ui.text_edit_singleline(&mut item_id).changed() { local_changed = true; }
+                            ui.end_row();
+                            ui.label("Count");
+                            if ui.add(egui::DragValue::new(&mut count).range(1..=999999)).changed() { local_changed = true; }
+                            ui.end_row();
+                            ui.label("Weight");
+                            if ui.add(egui::DragValue::new(&mut weight).range(0.0..=999999.0).speed(0.1)).changed() { local_changed = true; }
+                            ui.end_row();
+                            ui.label("Random bonus");
+                            if ui.add(egui::DragValue::new(&mut random_bonus).range(0..=999999)).changed() { local_changed = true; }
+                            ui.end_row();
+                        }
+                        "xp" | "xp_levels" => {
+                            ui.label("Amount");
+                            if ui.add(egui::DragValue::new(&mut xp).range(0..=9999999)).changed() { local_changed = true; }
+                            ui.end_row();
+                            ui.label("Weight");
+                            if ui.add(egui::DragValue::new(&mut weight).range(0.0..=999999.0).speed(0.1)).changed() { local_changed = true; }
+                            ui.end_row();
+                        }
+                        "command" => {
+                            ui.label("Command");
+                            if ui.add(egui::TextEdit::multiline(&mut command).desired_rows(2).desired_width(f32::INFINITY)).changed() { local_changed = true; }
+                            ui.end_row();
+                            ui.label("Weight");
+                            if ui.add(egui::DragValue::new(&mut weight).range(0.0..=999999.0).speed(0.1)).changed() { local_changed = true; }
+                            ui.end_row();
+                        }
+                        "loot" | "random" | "choice" => {
+                            ui.label("Table ID");
+                            if ui.text_edit_singleline(&mut table).changed() { local_changed = true; }
+                            ui.end_row();
+                        }
+                        _ => {
+                            ui.label("Fields");
+                            ui.small("Use the raw code panel for this reward type.");
+                            ui.end_row();
+                        }
+                    }
+                });
+
+                if local_changed {
+                    let mut list = root.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+                    if let Some(rm) = list.get_mut(ridx) {
+                        rm.set("type", snbt::SnbtValue::String(rtype.clone()));
+                        match rtype.as_str() {
+                            "item" => {
+                                rm.set("item", snbt::SnbtValue::String(item_id.clone()));
+                                if count <= 1 { rm.remove("count"); } else { rm.set("count", snbt::SnbtValue::Long(count)); }
+                                if (weight - 1.0).abs() < f32::EPSILON { rm.remove("weight"); } else { rm.set("weight", snbt::SnbtValue::Double(weight as f64)); }
+                                if random_bonus <= 0 { rm.remove("random_bonus"); } else { rm.set("random_bonus", snbt::SnbtValue::Long(random_bonus)); }
+                                rm.remove("xp"); rm.remove("xp_levels"); rm.remove("command"); rm.remove("table_id"); rm.remove("loot_table");
+                            }
+                            "xp" => {
+                                rm.set("xp", snbt::SnbtValue::Long(xp)); rm.remove("xp_levels");
+                                if (weight - 1.0).abs() < f32::EPSILON { rm.remove("weight"); } else { rm.set("weight", snbt::SnbtValue::Double(weight as f64)); }
+                                rm.remove("item"); rm.remove("count"); rm.remove("random_bonus"); rm.remove("command"); rm.remove("table_id"); rm.remove("loot_table");
+                            }
+                            "xp_levels" => {
+                                rm.set("xp_levels", snbt::SnbtValue::Long(xp)); rm.remove("xp");
+                                if (weight - 1.0).abs() < f32::EPSILON { rm.remove("weight"); } else { rm.set("weight", snbt::SnbtValue::Double(weight as f64)); }
+                                rm.remove("item"); rm.remove("count"); rm.remove("random_bonus"); rm.remove("command"); rm.remove("table_id"); rm.remove("loot_table");
+                            }
+                            "command" => {
+                                rm.set("command", snbt::SnbtValue::String(command));
+                                if (weight - 1.0).abs() < f32::EPSILON { rm.remove("weight"); } else { rm.set("weight", snbt::SnbtValue::Double(weight as f64)); }
+                                rm.remove("item"); rm.remove("count"); rm.remove("random_bonus"); rm.remove("xp"); rm.remove("xp_levels"); rm.remove("table_id"); rm.remove("loot_table");
+                            }
+                            "loot" | "random" | "choice" => {
+                                rm.set("table_id", snbt::SnbtValue::String(table));
+                                rm.remove("item"); rm.remove("count"); rm.remove("random_bonus"); rm.remove("xp"); rm.remove("xp_levels"); rm.remove("command"); rm.remove("loot_table");
+                            }
+                            _ => {}
+                        }
+                    }
+                    root.set("rewards", snbt::SnbtValue::List(list));
+                    changed = true;
+                }
+                ui.small("For NBT/components/advanced fields, use the raw code panel.");
+            });
+        } else {
+            ui.small("Select an entry to edit.");
+        }
+
+        if let Some(idx) = delete_idx {
+            let mut list = root.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+            if idx < list.len() { list.remove(idx); }
+            root.set("rewards", snbt::SnbtValue::List(list));
+            self.selected_reward_table_entry = None;
+            changed = true;
+        }
+        if let Some(idx) = move_up {
+            let mut list = root.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+            if idx > 0 && idx < list.len() { list.swap(idx - 1, idx); self.selected_reward_table_entry = Some(idx - 1); }
+            root.set("rewards", snbt::SnbtValue::List(list));
+            changed = true;
+        }
+        if let Some(idx) = move_down {
+            let mut list = root.get("rewards").and_then(|v| v.as_list()).cloned().unwrap_or_default();
+            if idx + 1 < list.len() { list.swap(idx, idx + 1); self.selected_reward_table_entry = Some(idx + 1); }
+            root.set("rewards", snbt::SnbtValue::List(list));
+            changed = true;
+        }
+
+        if changed {
+            if let Some(qf) = self.quest_files.get_mut(qf_idx) {
+                qf.root = root;
+            }
+            self.quest_editor_dirty = true;
+            self.quest_message = "Edited reward table (not saved to disk yet).".into();
+            self.reload_selected_quest_editor();
+            self.quest_editor_dirty = true;
+        }
     }
 
     fn ui_quest_tasks_editor(&mut self, ui: &mut egui::Ui) {
@@ -2907,6 +3204,15 @@ fn find_material_set_texture<R: std::io::Read + std::io::Seek>(archive: &mut zip
     None
 }
 
+fn default_reward_table_item() -> snbt::SnbtValue {
+    snbt::SnbtValue::Compound(vec![
+        ("type".into(), snbt::SnbtValue::String("item".into())),
+        ("item".into(), snbt::SnbtValue::String("minecraft:stone".into())),
+        ("count".into(), snbt::SnbtValue::Long(1)),
+        ("weight".into(), snbt::SnbtValue::Double(1.0)),
+    ])
+}
+
 fn resolve_item_icon_from_jars(_mods_dir: &PathBuf, jar_mods: &[(PathBuf, Option<String>)], item: &str) -> Option<PathBuf> {
     let s = item.trim();
     let base = s.split('{').next().unwrap_or(s).split('[').next().unwrap_or(s);
@@ -3322,6 +3628,10 @@ impl KubeQuestApp {
                         }
                     }
                     if ui.button("Save").clicked() { self.save_bhmenu(); }
+                    if ui.button("Open file location").clicked() {
+                        let p = PathBuf::from(self.bhmenu_path.trim());
+                        open_file_location(&p);
+                    }
                 });
                 egui::Grid::new("bhmenu_fields").num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
                     ui.label("Partner ID");
@@ -3357,6 +3667,10 @@ impl KubeQuestApp {
                     }
                     if ui.button("Save").clicked() { self.save_sdrp(); }
                     if ui.button("Load default template").clicked() { self.sdrp_text = default_sdrp_config().to_string(); self.sdrp_dirty = true; }
+                    if ui.button("Open file location").clicked() {
+                        let p = PathBuf::from(self.sdrp_path.trim());
+                        open_file_location(&p);
+                    }
                 });
                 if self.sdrp_dirty { ui.colored_label(egui::Color32::YELLOW, "Unsaved changes"); }
                 egui::ScrollArea::vertical().max_height(260.0).id_salt("sdrp_text").show(ui, |ui| {
@@ -3376,6 +3690,7 @@ impl KubeQuestApp {
                 ui.horizontal(|ui| {
                     ui.label(format!("Folder: {}", fm_dir.display()));
                     if ui.button("Open folder").clicked() { let _ = open::that(&fm_dir); }
+                    if ui.button("Open folder location").clicked() { open_file_location(&fm_dir); }
                     if ui.button("Refresh file list").clicked() {
                         if let Some(mp) = self.modpack.clone() { self.refresh_pack_tools(&mp); }
                     }
@@ -3402,6 +3717,13 @@ impl KubeQuestApp {
                         if ui.button("Save file").clicked() { self.save_fancymenu_file(); }
                         if ui.button("Reload file").clicked() {
                             if let Some(i) = self.selected_fancymenu_file { self.select_fancymenu_file(i); self.pack_tool_status = "Reloaded FancyMenu file.".into(); }
+                        }
+                        if ui.button("Open file location").clicked() {
+                            if let Some(i) = self.selected_fancymenu_file {
+                                if let Some(p) = self.fancymenu_files.get(i) {
+                                    open_file_location(p);
+                                }
+                            }
                         }
                     });
                     egui::ScrollArea::both().max_height(260.0).id_salt("fm_editor").show(ui, |ui| {
