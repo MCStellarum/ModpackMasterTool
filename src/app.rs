@@ -2589,6 +2589,7 @@ impl PackBenchApp {
         let file_list: Vec<(usize, String, QuestFileKind, usize, crate::quests::model::FileFormat)> = self.quest_files.iter().enumerate()
             .map(|(i, f)| (i, f.display_title(), f.kind.clone(), f.quest_count(), f.format)).collect();
 
+        if self.ui.quests_browser {
         egui::SidePanel::left("quests_files").resizable(true).default_width(280.0).width_range(40.0..=1600.0).show_inside(ui, |ui| {
             ui.label("Chapters / pages");
             ui.small("Select a chapter to view its map. Quests are grouped under their chapter.");
@@ -2683,7 +2684,9 @@ impl PackBenchApp {
                 }
             });
         });
+        }
 
+        if self.ui.quests_editor {
         egui::SidePanel::right("quest_detail").resizable(true).default_width(470.0).width_range(60.0..=1600.0).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Editor").strong());
@@ -2728,8 +2731,13 @@ impl PackBenchApp {
 
             ui.add_space(8.0);
             ui.separator();
-            self.ui_quest_assets_panel(ui);
+            if self.ui.quests_assets {
+                self.ui_quest_assets_panel(ui);
+            } else {
+                ui.small("Quest assets panel hidden (enable in ⚙ View).");
+            }
         });
+        }
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(qf_idx) = self.selected_quest_file else {
