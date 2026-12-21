@@ -15,6 +15,27 @@ pub struct CachedJarScan {
     pub item_assets: BTreeMap<String, Vec<PathBuf>>, // id -> extracted/cached asset paths
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DbStats {
+    pub jar_scans: i64,
+    pub item_rows: i64,
+    pub name_rows: i64,
+    pub asset_rows: i64,
+    pub db_size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CachedScanRow {
+    pub fingerprint: String,
+    pub jar_path: String,
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub scanned_at: i64,
+    pub item_count: i64,
+    pub asset_count: i64,
+}
+
 pub struct ModCacheDb {
     conn: Connection,
     pub path: PathBuf,
@@ -170,6 +191,56 @@ impl ModCacheDb {
                 }
             }
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<DbStats> {
+        let jar_scans: i64 = self.conn.query_row("SELECT COUNT(*) FROM jar_scans", [], |r| r.get(0)).unwrap_or(0);
+        let item_rows: i64 = self.conn.query_row("SELECT COUNT(*) FROM jar_items", [], |r| r.get(0)).unwrap_or(0);
+        let name_rows: i64 = self.conn.query_row("SELECT COUNT(*) FROM jar_item_names", [], |r| r.get(0)).unwrap_or(0);
+        let asset_rows: i64 = self.conn.query_row("SELECT COUNT(*) FROM jar_assets", [], |r| r.get(0)).unwrap_or(0);
+        let db_size_bytes = std::fs::metadata(&self.path).map(|m| m.len() as i64).unwrap_or(0);
+        Ok(DbStats { jar_scans, item_rows, name_rows, asset_rows, db_size_bytes })
+    }
+
+    pub fn list_recent_scans(&self, limit: i64) -> Result<Vec<CachedScanRow>> {
+        let mut stmt = self.conn.prepare(
+            r#"SELECT s.fingerprint, s.jar_path, COALESCE(s.mod_id,''), COALESCE(s.name,''), COALESCE(s.version,''), s.scanned_at,
+                      (SELECT COUNT(*) FROM jar_items i WHERE i.fingerprint=s.fingerprint) as item_count,
+                      (SELECT COUNT(*) FROM jar_assets a WHERE a.fingerprint=s.fingerprint) as asset_count
+               FROM jar_scans s ORDER BY s.scanned_at DESC LIMIT ?1"#,
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(CachedScanRow {
+                fingerprint: r.get(0)?,
+                jar_path: r.get(1)?,
+                mod_id: r.get(2)?,
+                name: r.get(3)?,
+                version: r.get(4)?,
+                scanned_at: r.get(5)?,
+                item_count: r.get(6)?,
+                asset_count: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows { out.push(row?); }
+        Ok(out)
+    }
+
+    pub fn clear_all(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "DELETE FROM jar_assets; DELETE FROM jar_item_names; DELETE FROM jar_items; DELETE FROM jar_scans; VACUUM;",
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_scan(&self, fingerprint: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM jar_scans WHERE fingerprint=?1", params![fingerprint])?;
+        tx.execute("DELETE FROM jar_items WHERE fingerprint=?1", params![fingerprint])?;
+        tx.execute("DELETE FROM jar_item_names WHERE fingerprint=?1", params![fingerprint])?;
+        tx.execute("DELETE FROM jar_assets WHERE fingerprint=?1", params![fingerprint])?;
         tx.commit()?;
         Ok(())
     }

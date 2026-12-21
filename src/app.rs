@@ -48,6 +48,7 @@ enum Tab {
     Mods,
     Items,
     PackTools,
+    Database,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,6 +901,10 @@ pub struct PackBenchApp {
     group_by_namespace: bool,
     mod_scan_db: Option<ModCacheDb>,
     mod_scan_status: String,
+    db_rows: Vec<crate::modpack::db::CachedScanRow>,
+    db_stats: crate::modpack::db::DbStats,
+    db_filter: String,
+    db_status: String,
 
     // Quest art assets
     quest_asset_filter: String,
@@ -1056,6 +1061,10 @@ impl PackBenchApp {
             group_by_namespace: true,
             mod_scan_db: ModCacheDb::open_default().ok(),
             mod_scan_status: String::new(),
+            db_rows: Vec::new(),
+            db_stats: crate::modpack::db::DbStats::default(),
+            db_filter: String::new(),
+            db_status: String::new(),
             quest_asset_filter: String::new(),
             app_state: AppState::load(),
             icon_texture_cache: std::collections::HashMap::new(),
@@ -1571,6 +1580,7 @@ impl eframe::App for PackBenchApp {
                 ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
                 ui.selectable_value(&mut self.tab, Tab::Items, "Items / Groups");
                 ui.selectable_value(&mut self.tab, Tab::PackTools, "Pack Tools");
+                ui.selectable_value(&mut self.tab, Tab::Database, "Database");
                 ui.separator();
                 ui.label("Modpack:");
                 ui.add(egui::TextEdit::singleline(&mut self.modpack_path_input).desired_width(360.0).hint_text("Path to Prism instance or minecraft folder"));
@@ -1624,6 +1634,7 @@ impl eframe::App for PackBenchApp {
                 Tab::Mods => self.ui_mods(ui),
                 Tab::Items => self.ui_items(ui),
                 Tab::PackTools => self.ui_pack_tools(ui),
+                Tab::Database => self.ui_database(ui),
             }
         });
     }
@@ -5314,6 +5325,92 @@ impl PackBenchApp {
             });
             }
         });
+    }
+
+    fn refresh_db_view(&mut self) {
+        let Some(db) = self.mod_scan_db.as_ref() else {
+            self.db_status = "Cache DB unavailable.".into();
+            self.db_rows.clear();
+            self.db_stats = crate::modpack::db::DbStats::default();
+            return;
+        };
+        match db.stats() {
+            Ok(s) => self.db_stats = s,
+            Err(e) => { self.db_status = format!("DB stats error: {e:#}"); return; }
+        }
+        match db.list_recent_scans(500) {
+            Ok(rows) => { self.db_rows = rows; self.db_status = format!("Loaded {} cached jar scan(s).", self.db_rows.len()); }
+            Err(e) => { self.db_status = format!("DB list error: {e:#}"); }
+        }
+    }
+
+    fn ui_database(&mut self, ui: &mut egui::Ui) {
+        if self.db_rows.is_empty() && self.db_stats.jar_scans == 0 && self.db_status.is_empty() {
+            self.refresh_db_view();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Mod Scan Database");
+            if ui.button("Refresh").clicked() { self.refresh_db_view(); }
+            if ui.button("Purge all cache").clicked() {
+                if let Some(db) = self.mod_scan_db.as_ref() {
+                    match db.clear_all() {
+                        Ok(_) => { self.db_status = "Purged all cached jar scans.".into(); self.refresh_db_view(); }
+                        Err(e) => self.db_status = format!("Purge failed: {e:#}"),
+                    }
+                } else {
+                    self.db_status = "Cache DB unavailable.".into();
+                }
+            }
+            if ui.button("Open DB location").clicked() {
+                if let Some(db) = self.mod_scan_db.as_ref() { open_file_location(&db.path); }
+            }
+        });
+        ui.separator();
+
+        let db_path = self.mod_scan_db.as_ref().map(|d| d.path.display().to_string()).unwrap_or_else(|| "(unavailable)".to_string());
+        let icon_cache = crate::modpack::db::global_icon_cache_dir().map(|p| p.display().to_string()).unwrap_or_else(|| "(unavailable)".to_string());
+        ui.label(format!("DB: {}", db_path));
+        ui.label(format!("Icon cache: {}", icon_cache));
+        ui.small(format!("Rows — jar_scans: {}, jar_items: {}, jar_item_names: {}, jar_assets: {} | DB size: {} bytes",
+            self.db_stats.jar_scans, self.db_stats.item_rows, self.db_stats.name_rows, self.db_stats.asset_rows, self.db_stats.db_size_bytes));
+        if !self.db_status.is_empty() { ui.colored_label(egui::Color32::LIGHT_BLUE, &self.db_status); }
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            ui.label("Filter:");
+            ui.text_edit_singleline(&mut self.db_filter);
+            if ui.button("Clear").clicked() { self.db_filter.clear(); }
+        });
+        ui.separator();
+
+        let filter = self.db_filter.to_lowercase();
+        let mut delete_fp: Option<String> = None;
+        egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
+            egui::Grid::new("db_rows_grid").striped(true).min_col_width(60.0).show(ui, |ui| {
+                ui.strong("Mod"); ui.strong("Version"); ui.strong("Items"); ui.strong("Assets"); ui.strong("Scanned at (unix)"); ui.strong("Jar"); ui.strong("Action"); ui.end_row();
+                for row in &self.db_rows {
+                    let hay = format!("{} {} {} {}", row.mod_id, row.name, row.version, row.jar_path).to_lowercase();
+                    if !filter.is_empty() && !hay.contains(&filter) { continue; }
+                    ui.label(if row.name.is_empty() { &row.mod_id } else { &row.name });
+                    ui.label(&row.version);
+                    ui.label(row.item_count.to_string());
+                    ui.label(row.asset_count.to_string());
+                    ui.label(row.scanned_at.to_string());
+                    ui.label(std::path::Path::new(&row.jar_path).file_name().and_then(|s| s.to_str()).unwrap_or(&row.jar_path));
+                    if ui.small_button("Delete row").clicked() { delete_fp = Some(row.fingerprint.clone()); }
+                    ui.end_row();
+                }
+            });
+        });
+
+        if let Some(fp) = delete_fp {
+            if let Some(db) = self.mod_scan_db.as_ref() {
+                match db.delete_scan(&fp) {
+                    Ok(_) => { self.db_status = "Deleted cached scan row.".into(); self.refresh_db_view(); }
+                    Err(e) => self.db_status = format!("Delete failed: {e:#}"),
+                }
+            }
+        }
     }
 }
 
