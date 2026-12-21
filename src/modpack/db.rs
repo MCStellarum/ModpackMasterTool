@@ -42,8 +42,7 @@ pub struct ModCacheDb {
 }
 
 impl ModCacheDb {
-    pub fn open_default() -> Result<Self> {
-        let path = default_db_path().context("could not determine PackBench data directory")?;
+    pub fn open_path(path: PathBuf) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
@@ -51,6 +50,11 @@ impl ModCacheDb {
         let db = Self { conn, path };
         db.init()?;
         Ok(db)
+    }
+
+    pub fn open_default() -> Result<Self> {
+        let path = default_db_path().context("could not determine PackBench data directory")?;
+        Self::open_path(path)
     }
 
     fn init(&self) -> Result<()> {

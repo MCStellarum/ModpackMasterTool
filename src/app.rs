@@ -997,6 +997,7 @@ impl UiVisibility {
 }
 impl PackBenchApp {
     pub fn new(_cc: &eframe::CreationContext<'_>, modpack_path: Option<PathBuf>) -> Self {
+        let app_state = AppState::load();
         let mut app = Self {
             tab: Tab::Dashboard,
             theme: ThemeMode::Dark,
@@ -1059,14 +1060,17 @@ impl PackBenchApp {
             selected_mod_namespace: None,
             item_filter: String::new(),
             group_by_namespace: true,
-            mod_scan_db: ModCacheDb::open_default().ok(),
+            mod_scan_db: {
+                let p = app_state.mod_db_path.trim().to_string();
+                if p.is_empty() { ModCacheDb::open_default().ok() } else { ModCacheDb::open_path(std::path::PathBuf::from(p)).ok() }
+            },
             mod_scan_status: String::new(),
             db_rows: Vec::new(),
             db_stats: crate::modpack::db::DbStats::default(),
             db_filter: String::new(),
             db_status: String::new(),
             quest_asset_filter: String::new(),
-            app_state: AppState::load(),
+            app_state,
             icon_texture_cache: std::collections::HashMap::new(),
             icon_jobs_queued: std::collections::HashSet::new(),
             icon_rx: None,
@@ -5373,6 +5377,36 @@ impl PackBenchApp {
         ui.label(format!("Icon cache: {}", icon_cache));
         ui.small(format!("Rows — jar_scans: {}, jar_items: {}, jar_item_names: {}, jar_assets: {} | DB size: {} bytes",
             self.db_stats.jar_scans, self.db_stats.item_rows, self.db_stats.name_rows, self.db_stats.asset_rows, self.db_stats.db_size_bytes));
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Database location (SQLite file path)").strong());
+            ui.small("Set a custom SQLite database file path (local file or a synced/mounted path). Leave empty to use the default PackBench data location. External SQL servers are not supported yet.");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.app_state.mod_db_path).desired_width(520.0).hint_text("Empty = default local SQLite DB"));
+                if ui.button("Apply / Reopen").clicked() {
+                    let p = self.app_state.mod_db_path.trim().to_string();
+                    let res = if p.is_empty() { ModCacheDb::open_default() } else { ModCacheDb::open_path(std::path::PathBuf::from(&p)) };
+                    match res {
+                        Ok(db) => {
+                            self.mod_scan_db = Some(db);
+                            let _ = self.app_state.save();
+                            self.db_rows.clear();
+                            self.db_stats = crate::modpack::db::DbStats::default();
+                            self.refresh_db_view();
+                            self.db_status = "Database opened.".into();
+                        }
+                        Err(e) => { self.db_status = format!("Failed to open DB: {e:#}"); }
+                    }
+                }
+                if ui.button("Use default").clicked() {
+                    self.app_state.mod_db_path.clear();
+                    match ModCacheDb::open_default() {
+                        Ok(db) => { self.mod_scan_db = Some(db); let _ = self.app_state.save(); self.db_rows.clear(); self.db_stats = crate::modpack::db::DbStats::default(); self.refresh_db_view(); self.db_status = "Using default database.".into(); }
+                        Err(e) => self.db_status = format!("Failed to open default DB: {e:#}"),
+                    }
+                }
+            });
+        });
         if !self.db_status.is_empty() { ui.colored_label(egui::Color32::LIGHT_BLUE, &self.db_status); }
         ui.separator();
 

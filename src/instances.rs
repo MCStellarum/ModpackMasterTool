@@ -285,13 +285,17 @@ pub struct AppState {
     pub last_modpack_path: String,
     #[serde(default = "default_true")]
     pub resume_last_project: bool,
+    /// Mod scan cache DB location. Empty = default local SQLite file.
+    /// Supports a filesystem path (SQLite). Reserved for future external DB URLs.
+    #[serde(default)]
+    pub mod_db_path: String,
 }
 
 fn default_true() -> bool { true }
 
 impl Default for AppState {
     fn default() -> Self {
-        Self { last_modpack_path: String::new(), resume_last_project: true }
+        Self { last_modpack_path: String::new(), resume_last_project: true, mod_db_path: String::new() }
     }
 }
 
