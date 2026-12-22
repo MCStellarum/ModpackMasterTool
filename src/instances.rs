@@ -289,13 +289,16 @@ pub struct AppState {
     /// Supports a filesystem path (SQLite). Reserved for future external DB URLs.
     #[serde(default)]
     pub mod_db_path: String,
+    /// Persisted UI panel/resize sizes (keyed by UI element id).
+    #[serde(default)]
+    pub ui_panel_sizes: std::collections::BTreeMap<String, f32>,
 }
 
 fn default_true() -> bool { true }
 
 impl Default for AppState {
     fn default() -> Self {
-        Self { last_modpack_path: String::new(), resume_last_project: true, mod_db_path: String::new() }
+        Self { last_modpack_path: String::new(), resume_last_project: true, mod_db_path: String::new(), ui_panel_sizes: std::collections::BTreeMap::new() }
     }
 }
 

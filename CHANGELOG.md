@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-21
+
 ### Added
 
+- KubeJS file browser as a folder tree (including `kubejs/data`) with line numbers in the code editor.
+- Shoot (`^...`) template expansion in the KubeJS editor (recipes/events/datapack helpers) and a Shoots panel for quick insert.
+- Startup script type dropdown when creating new startup scripts; new server scripts start with a `ServerEvents.recipes` wrapper.
+- `kubejs/data` datapack JSON creation/open support from the KubeJS tab.
+- Logs tab for instance logs/crash reports with filter, file tree list, open/copy path actions, auto-refresh, and syntax-colored log viewer.
+- Log selection helpers: copy selection/visible log and search selected or detected error line online.
+- ProbeJS dump ID lookup in the editor (`>` trigger) using `kubejs/probe/generated/globals.d.ts` (items/blocks/fluids), merged with mod-index results.
 - Drag-and-drop KubeJS recipe builder palette with per-recipe-type fields (shaped, shapeless, cooking variants, stonecutting, smithing, remove/replace operations, custom JS).
 - Syntax-highlighted KubeJS code editor with a basic checker for bracket/string/wrapper issues.
 - Undo/redo history for KubeJS script and builder edits, with configurable undo depth and action-log retention.
@@ -18,7 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- KubeJS workflow is code-editor-first; the visual KubeJS builder was removed.
+- Dashboard content scrolls vertically for smaller windows.
 - Make dashboard instance panels resizable and wider; add per-page "View" toggles to show/hide major UI panels.
+- Move KubeJS checker/history controls into the top editor toolbar and keep the editor as the main pane.
 
 ### Fixed
 
@@ -57,5 +69,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Remove the old tracked `KubeQuest.exe` binary from the repository.
 
-[Unreleased]: https://github.com/MCStellarum/PackBench/compare/v0.1.0-alpha.1...HEAD
+[Unreleased]: https://github.com/MCStellarum/PackBench/compare/v0.1.0-alpha.2...HEAD
+[0.1.0-alpha.2]: https://github.com/MCStellarum/PackBench/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/MCStellarum/PackBench/releases/tag/v0.1.0-alpha.1

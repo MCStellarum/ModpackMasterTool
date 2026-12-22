@@ -3,6 +3,18 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 fn open_file_location(path: &Path) {
     if path.as_os_str().is_empty() {
         return;
@@ -49,6 +61,7 @@ enum Tab {
     Items,
     PackTools,
     Database,
+    CrashLogs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,281 +76,39 @@ enum QuestEditMode {
     Code,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum KubeBlockKind {
-    Shaped,
-    Shapeless,
-    Smelting,
-    Blasting,
-    Smoking,
-    CampfireCooking,
-    Stonecutting,
-    SmithingTransform,
-    RemoveOutput,
-    RemoveInput,
-    RemoveMod,
-    ReplaceInput,
-    ReplaceOutput,
-    Custom,
-}
-
-impl KubeBlockKind {
-    fn label(&self) -> &'static str {
-        match self {
-            KubeBlockKind::Shaped => "Shaped crafting",
-            KubeBlockKind::Shapeless => "Shapeless crafting",
-            KubeBlockKind::Smelting => "Smelting",
-            KubeBlockKind::Blasting => "Blasting",
-            KubeBlockKind::Smoking => "Smoking",
-            KubeBlockKind::CampfireCooking => "Campfire cooking",
-            KubeBlockKind::Stonecutting => "Stonecutting",
-            KubeBlockKind::SmithingTransform => "Smithing transform",
-            KubeBlockKind::RemoveOutput => "Remove by output",
-            KubeBlockKind::RemoveInput => "Remove by input",
-            KubeBlockKind::RemoveMod => "Remove by mod",
-            KubeBlockKind::ReplaceInput => "Replace input",
-            KubeBlockKind::ReplaceOutput => "Replace output",
-            KubeBlockKind::Custom => "Custom JS",
-        }
+fn shoot_expansion(tok: &str) -> Option<&'static str> {
+    match tok {
+        "^recipes" | "^recipe" | "^server" => Some("ServerEvents.recipes(event => {\n  \n})"),
+        "^shaped" => Some("event.shaped('minecraft:output', [\n  ' A ',\n  ' B ',\n  ' A '\n], {\n  A: 'minecraft:stone',\n  B: 'minecraft:stick'\n})"),
+        "^shapeless" => Some("event.shapeless('minecraft:output', ['minecraft:stone', 'minecraft:stick'])"),
+        "^smelting" => Some("event.smelting('minecraft:output', 'minecraft:input')"),
+        "^blasting" => Some("event.blasting('minecraft:output', 'minecraft:input')"),
+        "^smoking" => Some("event.smoking('minecraft:output', 'minecraft:input')"),
+        "^campfire" => Some("event.campfireCooking('minecraft:output', 'minecraft:input')"),
+        "^stonecutting" => Some("event.stonecutting('minecraft:output', 'minecraft:input')"),
+        "^smithing" => Some("event.smithing('minecraft:netherite_pickaxe', 'minecraft:netherite_upgrade_smithing_template', 'minecraft:diamond_pickaxe', 'minecraft:netherite_ingot')"),
+        "^remove" => Some("event.remove({ output: 'modid:item' })"),
+        "^removeid" => Some("event.remove({ id: 'modid:recipe_id' })"),
+        "^removeinput" => Some("event.remove({ input: 'modid:item' })"),
+        "^removemod" => Some("event.remove({ mod: 'modid' })"),
+        "^replaceinput" => Some("event.replaceInput({ input: 'modid:old' }, 'modid:old', 'modid:new')"),
+        "^replaceoutput" => Some("event.replaceOutput({ output: 'modid:old' }, 'modid:old', 'modid:new')"),
+        "^tags" => Some("ServerEvents.tags('item', event => {\n  event.add('forge:ingots/example', 'modid:item')\n})"),
+        "^tagblock" => Some("ServerEvents.tags('block', event => {\n  event.add('minecraft:mineable/pickaxe', 'modid:block')\n})"),
+        "^tagfluid" => Some("ServerEvents.tags('fluid', event => {\n  event.add('forge:example', 'modid:fluid')\n})"),
+        "^loot" => Some("LootJS.modifiers(event => {\n  event.addBlockLootModifier('minecraft:grass').addLoot('minecraft:wheat_seeds')\n})"),
+        "^custom" => Some("event.custom({\n  type: 'modid:recipe_type',\n  \n})"),
+        "^event.server" | "^event.recipes" => Some("ServerEvents.recipes(event => {\n  \n})"),
+        "^event.startup" => Some("StartupEvents.registry('item', event => {\n  // event.create('example_item').displayName('Example Item')\n})"),
+        "^event.startup.block" => Some("StartupEvents.registry('block', event => {\n  // event.create('example_block').displayName('Example Block')\n})"),
+        "^event.startup.fluid" => Some("StartupEvents.registry('fluid', event => {\n  // event.create('example_fluid').displayName('Example Fluid')\n})"),
+        "^event.client" => Some("ClientEvents.loggedIn(event => {\n  \n})"),
+        "^event.tags" => Some("ServerEvents.tags('item', event => {\n  \n})"),
+        "^event.blockloot" => Some("ServerEvents.blockLootTables(event => {\n  \n})"),
+        "^datapack" | "^jsonrecipe" => Some("{\n  \"type\": \"minecraft:crafting_shapeless\",\n  \"ingredients\": [\n    { \"item\": \"minecraft:stone\" }\n  ],\n  \"result\": { \"item\": \"minecraft:cobblestone\", \"count\": 1 }\n}"),
+        "^lootjson" => Some("{\n  \"type\": \"minecraft:block\",\n  \"pools\": [\n    {\n      \"rolls\": 1,\n      \"entries\": [\n        { \"type\": \"minecraft:item\", \"name\": \"minecraft:stone\" }\n      ]\n    }\n  ]\n}"),
+        _ => None,
     }
-
-    fn palette() -> &'static [KubeBlockKind] {
-        &[
-            KubeBlockKind::Shaped,
-            KubeBlockKind::Shapeless,
-            KubeBlockKind::Smelting,
-            KubeBlockKind::Blasting,
-            KubeBlockKind::Smoking,
-            KubeBlockKind::CampfireCooking,
-            KubeBlockKind::Stonecutting,
-            KubeBlockKind::SmithingTransform,
-            KubeBlockKind::RemoveOutput,
-            KubeBlockKind::RemoveInput,
-            KubeBlockKind::RemoveMod,
-            KubeBlockKind::ReplaceInput,
-            KubeBlockKind::ReplaceOutput,
-            KubeBlockKind::Custom,
-        ]
-    }
-}
-
-#[derive(Debug, Clone)]
-struct KubeBlock {
-    kind: KubeBlockKind,
-    output: String,
-    input: String,
-    input2: String,
-    pattern: [String; 3],
-    keys: String, // "A=minecraft:stone,B=minecraft:stick"
-    custom: String,
-}
-
-impl KubeBlock {
-    fn new(kind: KubeBlockKind) -> Self {
-        match kind {
-            KubeBlockKind::Shaped => Self {
-                kind,
-                output: "minecraft:output_item".into(),
-                input: String::new(),
-                input2: String::new(),
-                pattern: ["AAA".into(), " B ".into(), "AAA".into()],
-                keys: "A=minecraft:stone,B=minecraft:stick".into(),
-                custom: String::new(),
-            },
-            KubeBlockKind::Shapeless => Self {
-                kind,
-                output: "minecraft:output_item".into(),
-                input: "minecraft:stone,minecraft:stick".into(),
-                input2: String::new(),
-                pattern: Default::default(),
-                keys: String::new(),
-                custom: String::new(),
-            },
-            KubeBlockKind::Smelting | KubeBlockKind::Blasting | KubeBlockKind::Smoking | KubeBlockKind::CampfireCooking | KubeBlockKind::Stonecutting => Self {
-                kind,
-                output: "minecraft:output_item".into(),
-                input: "minecraft:input_item".into(),
-                input2: String::new(),
-                pattern: Default::default(),
-                keys: String::new(),
-                custom: String::new(),
-            },
-            KubeBlockKind::SmithingTransform => Self {
-                kind,
-                output: "minecraft:netherite_pickaxe".into(),
-                input: "minecraft:netherite_upgrade_smithing_template".into(), // template
-                input2: "minecraft:diamond_pickaxe,minecraft:netherite_ingot".into(), // base,addition
-                pattern: Default::default(),
-                keys: String::new(),
-                custom: String::new(),
-            },
-            KubeBlockKind::RemoveOutput => Self { kind, output: "modid:item_id".into(), input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
-            KubeBlockKind::RemoveInput => Self { kind, output: String::new(), input: "modid:item_id".into(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
-            KubeBlockKind::RemoveMod => Self { kind, output: String::new(), input: "modid".into(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
-            KubeBlockKind::ReplaceInput => Self { kind, output: "minecraft:new_item".into(), input: "minecraft:old_item".into(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
-            KubeBlockKind::ReplaceOutput => Self { kind, output: "minecraft:new_item".into(), input: "minecraft:old_item".into(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() },
-            KubeBlockKind::Custom => Self {
-                kind,
-                output: String::new(),
-                input: String::new(),
-                input2: String::new(),
-                pattern: Default::default(),
-                keys: String::new(),
-                custom: "  // custom KubeJS recipe code\n  // event.shaped('minecraft:stick', ['A','A'], { A: 'minecraft:oak_planks' })\n".into(),
-            },
-        }
-    }
-
-    fn title(&self) -> &'static str {
-        self.kind.label()
-    }
-
-    fn to_js(&self) -> String {
-        match self.kind {
-            KubeBlockKind::Shaped => {
-                let mut map_lines = Vec::new();
-                for part in self.keys.split(',') {
-                    let part = part.trim();
-                    if part.is_empty() { continue; }
-                    if let Some((k,v)) = part.split_once('=') {
-                        let key = k.trim();
-                        let val = v.trim();
-                        if !key.is_empty() && !val.is_empty() {
-                            map_lines.push(format!("    {}: '{}'", key, val));
-                        }
-                    }
-                }
-                let map = if map_lines.is_empty() { "    A: 'minecraft:air'".to_string() } else { map_lines.join(",\n") };
-                format!(
-"  event.shaped('{}', [\n    '{}',\n    '{}',\n    '{}'\n  ], {{\n{}\n  }})",
-                    escape_js_single(self.output.trim()),
-                    escape_js_single(&self.pattern[0]),
-                    escape_js_single(&self.pattern[1]),
-                    escape_js_single(&self.pattern[2]),
-                    map
-                )
-            }
-            KubeBlockKind::Shapeless => {
-                let items: Vec<String> = self.input.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| format!("    '{}'", escape_js_single(s))).collect();
-                let items = if items.is_empty() { "    'minecraft:air'".to_string() } else { items.join(",\n") };
-                format!("  event.shapeless('{}', [\n{}\n  ])", escape_js_single(self.output.trim()), items)
-            }
-            KubeBlockKind::Smelting => format!("  event.smelting('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
-            KubeBlockKind::Blasting => format!("  event.blasting('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
-            KubeBlockKind::Smoking => format!("  event.smoking('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
-            KubeBlockKind::CampfireCooking => format!("  event.campfireCooking('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
-            KubeBlockKind::Stonecutting => format!("  event.stonecutting('{}', '{}')", escape_js_single(self.output.trim()), escape_js_single(self.input.trim())),
-            KubeBlockKind::SmithingTransform => {
-                let mut parts = self.input2.split(',').map(|s| s.trim()).filter(|s| !s.is_empty());
-                let base = parts.next().unwrap_or("minecraft:diamond_pickaxe");
-                let addition = parts.next().unwrap_or("minecraft:netherite_ingot");
-                format!(
-                    "  event.smithing('{}', '{}', '{}', '{}')",
-                    escape_js_single(self.output.trim()),
-                    escape_js_single(self.input.trim()),
-                    escape_js_single(base),
-                    escape_js_single(addition)
-                )
-            }
-            KubeBlockKind::RemoveOutput => format!("  event.remove({{ output: '{}' }})", escape_js_single(self.output.trim())),
-            KubeBlockKind::RemoveInput => format!("  event.remove({{ input: '{}' }})", escape_js_single(self.input.trim())),
-            KubeBlockKind::RemoveMod => format!("  event.remove({{ mod: '{}' }})", escape_js_single(self.input.trim())),
-            KubeBlockKind::ReplaceInput => format!("  event.replaceInput({{ input: '{}' }}, '{}', '{}')", escape_js_single(self.input.trim()), escape_js_single(self.input.trim()), escape_js_single(self.output.trim())),
-            KubeBlockKind::ReplaceOutput => format!("  event.replaceOutput({{ output: '{}' }}, '{}', '{}')", escape_js_single(self.input.trim()), escape_js_single(self.input.trim()), escape_js_single(self.output.trim())),
-            KubeBlockKind::Custom => {
-                let mut c = self.custom.clone();
-                if c.trim().is_empty() {
-                    c = "  // custom code".to_string();
-                }
-                if !c.ends_with('\n') { c.push('\n'); }
-                c
-            }
-        }
-    }
-
-    fn validate(&self) -> Vec<String> {
-        let mut issues = Vec::new();
-        let has_ns = |s: &str| s.contains(':') || s.trim().is_empty();
-        match self.kind {
-            KubeBlockKind::Shaped => {
-                if self.output.trim().is_empty() { issues.push("Output item is empty".into()); }
-                if !self.output.contains(':') && !self.output.trim().is_empty() { issues.push("Output should be namespaced (modid:item)".into()); }
-                let mut used = std::collections::BTreeSet::new();
-                for row in &self.pattern {
-                    for ch in row.chars() { if ch != ' ' { used.insert(ch); } }
-                }
-                if used.is_empty() { issues.push("Pattern is empty".into()); }
-                for part in self.keys.split(',') {
-                    let part = part.trim();
-                    if part.is_empty() { continue; }
-                    if let Some((k,v)) = part.split_once('=') {
-                        let k = k.trim();
-                        let v = v.trim();
-                        if k.len() != 1 { issues.push(format!("Key '{}' should be one character", k)); }
-                        if !v.contains(':') { issues.push(format!("Key {} value should be namespaced", k)); }
-                        used.remove(&k.chars().next().unwrap_or(' '));
-                    } else {
-                        issues.push(format!("Bad key mapping '{}', expected A=modid:item", part));
-                    }
-                }
-                for missing in used { issues.push(format!("Pattern uses '{}' but no key mapping was provided", missing)); }
-            }
-            KubeBlockKind::Shapeless => {
-                if self.output.trim().is_empty() { issues.push("Output item is empty".into()); }
-                if !self.output.contains(':') && !self.output.trim().is_empty() { issues.push("Output should be namespaced (modid:item)".into()); }
-                let items: Vec<_> = self.input.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                if items.is_empty() { issues.push("No input items".into()); }
-                for it in items { if !it.contains(':') { issues.push(format!("Input '{}' should be namespaced", it)); } }
-            }
-            KubeBlockKind::Smelting | KubeBlockKind::Blasting | KubeBlockKind::Smoking | KubeBlockKind::CampfireCooking | KubeBlockKind::Stonecutting => {
-                if self.input.trim().is_empty() { issues.push("Input is empty".into()); }
-                if self.output.trim().is_empty() { issues.push("Output is empty".into()); }
-                if !self.input.trim().is_empty() && !self.input.contains(':') { issues.push("Input should be namespaced".into()); }
-                if !self.output.trim().is_empty() && !self.output.contains(':') { issues.push("Output should be namespaced".into()); }
-            }
-            KubeBlockKind::SmithingTransform => {
-                if self.output.trim().is_empty() { issues.push("Result is empty".into()); }
-                if self.input.trim().is_empty() { issues.push("Template is empty".into()); }
-                let parts: Vec<_> = self.input2.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                if parts.len() < 2 { issues.push("Need base and addition (comma separated)".into()); }
-                for s in [self.output.trim(), self.input.trim()].into_iter().chain(parts.into_iter()) {
-                    if !s.is_empty() && !s.contains(':') { issues.push(format!("'{}' should be namespaced", s)); }
-                }
-            }
-            KubeBlockKind::RemoveOutput => { if self.output.trim().is_empty() { issues.push("Output filter is empty".into()); } }
-            KubeBlockKind::RemoveInput => { if self.input.trim().is_empty() { issues.push("Input filter is empty".into()); } }
-            KubeBlockKind::RemoveMod => { if self.input.trim().is_empty() { issues.push("Mod id is empty".into()); } }
-            KubeBlockKind::ReplaceInput | KubeBlockKind::ReplaceOutput => {
-                if self.input.trim().is_empty() || self.output.trim().is_empty() { issues.push("Both old and new item ids are required".into()); }
-                if !self.input.trim().is_empty() && !self.input.contains(':') { issues.push("Old item should be namespaced".into()); }
-                if !self.output.trim().is_empty() && !self.output.contains(':') { issues.push("New item should be namespaced".into()); }
-            }
-            KubeBlockKind::Custom => { if self.custom.trim().is_empty() { issues.push("Custom block is empty".into()); } }
-        }
-        let _ = has_ns;
-        issues
-    }
-}
-
-fn escape_js_single(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
-}
-
-fn default_kube_builder_blocks() -> Vec<KubeBlock> {
-    vec![KubeBlock::new(KubeBlockKind::Shaped)]
-}
-
-fn generate_kube_script(blocks: &[KubeBlock]) -> String {
-    let mut inner = String::new();
-    for b in blocks {
-        inner.push_str(&b.to_js());
-        if !inner.ends_with('\n') { inner.push('\n'); }
-        inner.push('\n');
-    }
-    if inner.trim().is_empty() {
-        inner.push_str("  // Add recipe blocks from the builder.\n");
-    }
-    format!("// Generated/edited by PackBench visual builder\nServerEvents.recipes(event => {{\n{}}})\n", inner)
 }
 
 #[derive(Debug, Clone)]
@@ -410,8 +181,6 @@ fn analyze_kube_script(text: &str) -> Vec<KubeDiag> {
 struct KubeSnapshot {
     script_text: String,
     script_dirty: bool,
-    blocks: Vec<KubeBlock>,
-    selected_block: Option<usize>,
     label: String,
     ts: std::time::SystemTime,
 }
@@ -425,330 +194,11 @@ struct ActionLogEntry {
 fn format_log_time(ts: std::time::SystemTime) -> String {
     let dur = ts.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = dur.as_secs() as i64;
-    // local-ish simple UTC formatting without extra deps
     let s = secs % 86400;
     let h = (s / 3600) as u32;
     let m = ((s % 3600) / 60) as u32;
     let sec = (s % 60) as u32;
     format!("{:02}:{:02}:{:02} UTC", h, m, sec)
-}
-
-#[derive(Debug, Clone)]
-enum JsLit {
-    Str(String),
-    Num(f64),
-    Bool(bool),
-    Null,
-    Array(Vec<JsLit>),
-    Object(Vec<(String, JsLit)>),
-    Ident(String),
-}
-
-fn parse_js_string_at(s: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    let quote = *bytes.get(start)? as char;
-    if quote != '\'' && quote != '"' && quote != '`' { return None; }
-    let mut i = start + 1;
-    let mut out = String::new();
-    let mut esc = false;
-    while i < s.len() {
-        let ch = s[i..].chars().next()?;
-        i += ch.len_utf8();
-        if esc { out.push(ch); esc = false; continue; }
-        if ch == '\\' { esc = true; continue; }
-        if ch == quote { return Some((out, i)); }
-        out.push(ch);
-    }
-    None
-}
-
-fn skip_ws_comments(s: &str, mut i: usize) -> usize {
-    let b = s.as_bytes();
-    loop {
-        while i < b.len() && (b[i] as char).is_whitespace() { i += 1; }
-        if i + 1 < b.len() && b[i] == b'/' && b[i+1] == b'/' {
-            while i < b.len() && b[i] != b'\n' { i += 1; }
-            continue;
-        }
-        if i + 1 < b.len() && b[i] == b'/' && b[i+1] == b'*' {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i+1] == b'/') { i += 1; }
-            if i + 1 < b.len() { i += 2; }
-            continue;
-        }
-        break;
-    }
-    i
-}
-
-fn parse_js_lit(s: &str, start: usize) -> Option<(JsLit, usize)> {
-    let i = skip_ws_comments(s, start);
-    let b = s.as_bytes();
-    let ch = *b.get(i)? as char;
-    if ch == '\'' || ch == '"' || ch == '`' {
-        let (v, j) = parse_js_string_at(s, i)?;
-        return Some((JsLit::Str(v), j));
-    }
-    if ch == '[' {
-        let mut j = i + 1;
-        let mut items = Vec::new();
-        loop {
-            j = skip_ws_comments(s, j);
-            if j >= b.len() { return Some((JsLit::Array(items), j)); }
-            if b[j] as char == ']' { return Some((JsLit::Array(items), j + 1)); }
-            let (v, nj) = parse_js_lit(s, j)?;
-            items.push(v);
-            j = skip_ws_comments(s, nj);
-            if j < b.len() && b[j] as char == ',' { j += 1; continue; }
-            if j < b.len() && b[j] as char == ']' { return Some((JsLit::Array(items), j + 1)); }
-        }
-    }
-    if ch == '{' {
-        let mut j = i + 1;
-        let mut map = Vec::new();
-        loop {
-            j = skip_ws_comments(s, j);
-            if j >= b.len() { return Some((JsLit::Object(map), j)); }
-            if b[j] as char == '}' { return Some((JsLit::Object(map), j + 1)); }
-            // key
-            let key: String;
-            let c = b[j] as char;
-            if c == '\'' || c == '"' || c == '`' {
-                let (k, nj) = parse_js_string_at(s, j)?; key = k; j = nj;
-            } else {
-                let startk = j;
-                while j < b.len() {
-                    let cc = b[j] as char;
-                    if cc.is_alphanumeric() || cc == '_' || cc == '$' || cc == '-' || cc == ':' { j += 1; } else { break; }
-                }
-                if j == startk { j += 1; continue; }
-                key = s[startk..j].to_string();
-            }
-            j = skip_ws_comments(s, j);
-            if j < b.len() && b[j] as char == ':' { j += 1; }
-            let (v, nj) = parse_js_lit(s, j)?;
-            map.push((key, v));
-            j = skip_ws_comments(s, nj);
-            if j < b.len() && b[j] as char == ',' { j += 1; continue; }
-            if j < b.len() && b[j] as char == '}' { return Some((JsLit::Object(map), j + 1)); }
-        }
-    }
-    if ch == '-' || ch.is_ascii_digit() {
-        let mut j = i;
-        if ch == '-' { j += 1; }
-        while j < b.len() {
-            let c = b[j] as char;
-            if c.is_ascii_digit() || c == '.' { j += 1; } else { break; }
-        }
-        if let Ok(n) = s[i..j].parse::<f64>() { return Some((JsLit::Num(n), j)); }
-    }
-    if s[i..].starts_with("true") { return Some((JsLit::Bool(true), i + 4)); }
-    if s[i..].starts_with("false") { return Some((JsLit::Bool(false), i + 5)); }
-    if s[i..].starts_with("null") { return Some((JsLit::Null, i + 4)); }
-    // identifier
-    if ch.is_alphabetic() || ch == '_' || ch == '$' {
-        let mut j = i + 1;
-        while j < b.len() {
-            let c = b[j] as char;
-            if c.is_alphanumeric() || c == '_' || c == '$' || c == '.' { j += 1; } else { break; }
-        }
-        return Some((JsLit::Ident(s[i..j].to_string()), j));
-    }
-    None
-}
-
-fn js_lit_to_string(v: &JsLit) -> Option<String> {
-    match v {
-        JsLit::Str(s) => Some(s.clone()),
-        JsLit::Ident(s) => Some(s.clone()),
-        JsLit::Num(n) => {
-            if (*n - n.round()).abs() < 0.000001 { Some(format!("{}", *n as i64)) } else { Some(n.to_string()) }
-        }
-        JsLit::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
-fn parse_js_args(args_src: &str) -> Vec<JsLit> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < args_src.len() {
-        i = skip_ws_comments(args_src, i);
-        if i >= args_src.len() { break; }
-        if args_src.as_bytes()[i] as char == ',' { i += 1; continue; }
-        if let Some((v, j)) = parse_js_lit(args_src, i) {
-            out.push(v);
-            i = j;
-        } else {
-            i += args_src[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        }
-    }
-    out
-}
-
-fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if *bytes.get(open_idx)? as char != '(' { return None; }
-    let mut depth = 0i32;
-    let mut i = open_idx;
-    let mut in_str: Option<char> = None;
-    let mut esc = false;
-    while i < bytes.len() {
-        let ch = s[i..].chars().next()?;
-        let ch_len = ch.len_utf8();
-        if let Some(q) = in_str {
-            if esc { esc = false; i += ch_len; continue; }
-            if ch == '\\' { esc = true; i += ch_len; continue; }
-            if ch == q { in_str = None; }
-            i += ch_len; continue;
-        }
-        match ch {
-            '\'' | '"' | '`' => in_str = Some(ch),
-            '(' => depth += 1,
-            ')' => { depth -= 1; if depth == 0 { return Some(i); } }
-            _ => {}
-        }
-        i += ch_len;
-    }
-    None
-}
-
-fn parse_recipe_blocks_from_script(text: &str) -> Vec<KubeBlock> {
-    let mut blocks = Vec::new();
-    // detect common event param names
-    let mut event_names: Vec<String> = vec!["event".into(), "e".into(), "allthemods".into()];
-    // very light detection: ServerEvents.recipes(name => ...)
-    let lower = text.to_lowercase();
-    if let Some(pos) = lower.find("serverevents.recipes") {
-        let after = &text[pos..];
-        if let Some(lp) = after.find('(') {
-            let inside = &after[lp+1..];
-            let trimmed = inside.trim_start();
-            let mut name = String::new();
-            for ch in trimmed.chars() {
-                if ch.is_alphabetic() || ch == '_' || ch == '$' || (!name.is_empty() && ch.is_ascii_digit()) { name.push(ch); }
-                else { break; }
-            }
-            if !name.is_empty() && !event_names.contains(&name) {
-                event_names.insert(0, name);
-            }
-        }
-    }
-
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = text[i..].chars().next().unwrap_or('\0');
-        if !(ch.is_alphabetic() || ch == '_' || ch == '$') { i += ch.len_utf8(); continue; }
-        let start = i;
-        i += ch.len_utf8();
-        while i < bytes.len() {
-            let c = text[i..].chars().next().unwrap_or('\0');
-            if c.is_alphanumeric() || c == '_' || c == '$' || c == '.' { i += c.len_utf8(); } else { break; }
-        }
-        let ident = &text[start..i];
-        // match eventName.method( or name.recipes.<type>(...)
-        let mut matched_method: Option<String> = None;
-        for en in &event_names {
-            let prefix = format!("{}.", en);
-            if ident.starts_with(&prefix) {
-                let m = &ident[prefix.len()..];
-                // support recipes.gtceu.foo.bar not parsed as known simple; but handle direct methods
-                matched_method = Some(m.to_string());
-                break;
-            }
-        }
-        let Some(method) = matched_method else { continue; };
-        let j = skip_ws_comments(text, i);
-        if j >= bytes.len() || bytes[j] as char != '(' { continue; }
-        let Some(end_paren) = find_matching_paren(text, j) else { continue; };
-        let args_src = &text[j+1..end_paren];
-        let args = parse_js_args(args_src);
-
-        let block = match method.as_str() {
-            "shaped" => {
-                let output = args.get(0).and_then(js_lit_to_string).unwrap_or_default();
-                let mut pattern = [String::new(), String::new(), String::new()];
-                if let Some(JsLit::Array(arr)) = args.get(1) {
-                    for (idx, v) in arr.iter().take(3).enumerate() { pattern[idx] = js_lit_to_string(v).unwrap_or_default(); }
-                }
-                let mut keys: Vec<String> = Vec::new();
-                if let Some(JsLit::Object(map)) = args.get(2) {
-                    for (k,v) in map { if let Some(vs) = js_lit_to_string(v) { keys.push(format!("{}={}", k, vs)); } }
-                }
-                Some(KubeBlock { kind: KubeBlockKind::Shaped, output, input: String::new(), input2: String::new(), pattern, keys: keys.join(","), custom: String::new() })
-            }
-            "shapeless" => {
-                let output = args.get(0).and_then(js_lit_to_string).unwrap_or_default();
-                let mut inputs: Vec<String> = Vec::new();
-                if let Some(JsLit::Array(arr)) = args.get(1) {
-                    for v in arr { if let Some(s) = js_lit_to_string(v) { inputs.push(s); } }
-                }
-                Some(KubeBlock { kind: KubeBlockKind::Shapeless, output, input: inputs.join(","), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() })
-            }
-            "smelting" => Some(KubeBlock { kind: KubeBlockKind::Smelting, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
-            "blasting" => Some(KubeBlock { kind: KubeBlockKind::Blasting, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
-            "smoking" => Some(KubeBlock { kind: KubeBlockKind::Smoking, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
-            "campfireCooking" | "campfire_cooking" => Some(KubeBlock { kind: KubeBlockKind::CampfireCooking, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
-            "stonecutting" => Some(KubeBlock { kind: KubeBlockKind::Stonecutting, output: args.get(0).and_then(js_lit_to_string).unwrap_or_default(), input: args.get(1).and_then(js_lit_to_string).unwrap_or_default(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }),
-            "smithing" => {
-                let output = args.get(0).and_then(js_lit_to_string).unwrap_or_default();
-                let template = args.get(1).and_then(js_lit_to_string).unwrap_or_default();
-                let base = args.get(2).and_then(js_lit_to_string).unwrap_or_default();
-                let addition = args.get(3).and_then(js_lit_to_string).unwrap_or_default();
-                let input2 = [base, addition].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",");
-                Some(KubeBlock { kind: KubeBlockKind::SmithingTransform, output, input: template, input2, pattern: Default::default(), keys: String::new(), custom: String::new() })
-            }
-            "remove" => {
-                // event.remove({output:'x'}) or {id:'x'} or {mod:'x'} or {input:'x'}
-                if let Some(JsLit::Object(map)) = args.get(0) {
-                    let get = |name: &str| map.iter().find(|(k,_)| k == name).and_then(|(_,v)| js_lit_to_string(v));
-                    if let Some(v) = get("output") { Some(KubeBlock { kind: KubeBlockKind::RemoveOutput, output: v, input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }) }
-                    else if let Some(v) = get("input") { Some(KubeBlock { kind: KubeBlockKind::RemoveInput, output: String::new(), input: v, input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }) }
-                    else if let Some(v) = get("mod") { Some(KubeBlock { kind: KubeBlockKind::RemoveMod, output: String::new(), input: v, input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() }) }
-                    else { Some(KubeBlock { kind: KubeBlockKind::Custom, output: String::new(), input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: format!("  {}.remove({})", event_names.get(0).cloned().unwrap_or_else(|| "event".into()), args_src.trim()) }) }
-                } else {
-                    Some(KubeBlock { kind: KubeBlockKind::Custom, output: String::new(), input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: format!("  {}.remove({})", event_names.get(0).cloned().unwrap_or_else(|| "event".into()), args_src.trim()) })
-                }
-            }
-            "replaceInput" => {
-                // common: event.replaceInput({input:'old'}, 'old', 'new') OR ({}, 'old','new')
-                let old = args.get(1).and_then(js_lit_to_string).or_else(|| args.get(0).and_then(|v| if let JsLit::Object(m)=v { m.iter().find(|(k,_)|k=="input").and_then(|(_,v)|js_lit_to_string(v)) } else { None })).unwrap_or_default();
-                let newv = args.get(2).and_then(js_lit_to_string).unwrap_or_default();
-                Some(KubeBlock { kind: KubeBlockKind::ReplaceInput, output: newv, input: old, input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() })
-            }
-            "replaceOutput" => {
-                let old = args.get(1).and_then(js_lit_to_string).or_else(|| args.get(0).and_then(|v| if let JsLit::Object(m)=v { m.iter().find(|(k,_)|k=="output").and_then(|(_,v)|js_lit_to_string(v)) } else { None })).unwrap_or_default();
-                let newv = args.get(2).and_then(js_lit_to_string).unwrap_or_default();
-                Some(KubeBlock { kind: KubeBlockKind::ReplaceOutput, output: newv, input: old, input2: String::new(), pattern: Default::default(), keys: String::new(), custom: String::new() })
-            }
-            _ => {
-                // skip internal/non-recipe chains by default; capture obvious recipe-like calls as custom
-                let m = method.as_str();
-                let recipe_like = m.contains("recipes.") || m.ends_with("shaped") || m.ends_with("shapeless") || m.ends_with("smelting") || m.contains("cutting") || m.contains("press") || m.contains("mix") || m.contains("crush") || m.contains("milling");
-                if recipe_like || m == "custom" || m == "recipetype" {
-                    let mut call = format!("  {}.{}({})", event_names.get(0).cloned().unwrap_or_else(|| "event".into()), m, args_src.trim());
-                    // keep any chained .id(...) that immediately follows
-                    let tail = &text[end_paren+1..];
-                    let tail_trim = tail.trim_start();
-                    if tail_trim.starts_with(".id(") {
-                        if let Some(lp) = tail.find('(') {
-                            let abs_lp = end_paren + 1 + lp;
-                            if let Some(ep) = find_matching_paren(text, abs_lp) {
-                                call.push_str(&text[end_paren+1..=ep]);
-                            }
-                        }
-                    }
-                    Some(KubeBlock { kind: KubeBlockKind::Custom, output: String::new(), input: String::new(), input2: String::new(), pattern: Default::default(), keys: String::new(), custom: call })
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some(b) = block { blocks.push(b); }
-        i = end_paren + 1;
-    }
-    blocks
 }
 
 fn kubejs_syntax_layouter(ui: &egui::Ui, text: &str, _wrap_width: f32) -> std::sync::Arc<egui::Galley> {
@@ -830,6 +280,68 @@ fn kubejs_syntax_layouter(ui: &egui::Ui, text: &str, _wrap_width: f32) -> std::s
     ui.fonts(|f| f.layout_job(job))
 }
 
+fn log_syntax_layouter(ui: &egui::Ui, text: &str, _wrap_width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    let normal = egui::TextFormat::simple(egui::FontId::monospace(12.5), ui.visuals().text_color());
+    let dim = egui::TextFormat::simple(egui::FontId::monospace(12.5), egui::Color32::from_rgb(140, 150, 165));
+    let err = egui::TextFormat::simple(egui::FontId::monospace(12.5), egui::Color32::from_rgb(255, 120, 120));
+    let warn = egui::TextFormat::simple(egui::FontId::monospace(12.5), egui::Color32::from_rgb(255, 210, 120));
+    let info = egui::TextFormat::simple(egui::FontId::monospace(12.5), egui::Color32::from_rgb(120, 200, 255));
+    let ok = egui::TextFormat::simple(egui::FontId::monospace(12.5), egui::Color32::from_rgb(140, 220, 140));
+    let ts = egui::TextFormat::simple(egui::FontId::monospace(12.5), egui::Color32::from_rgb(180, 160, 255));
+    let pathc = egui::TextFormat::simple(egui::FontId::monospace(12.5), egui::Color32::from_rgb(255, 220, 140));
+
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let l = line.trim_end_matches('\n');
+        let lower = l.to_lowercase();
+        let fmt = if lower.contains("error") || lower.contains("exception") || lower.contains("fatal") || lower.contains("panic") || lower.contains("caused by:") {
+            err.clone()
+        } else if lower.contains("warn") {
+            warn.clone()
+        } else if lower.contains("info]") || lower.contains("[info") || lower.contains("debug]") {
+            info.clone()
+        } else if lower.contains("success") || lower.contains("loaded") {
+            ok.clone()
+        } else if l.starts_with("	at ") || l.starts_with("\tat ") || l.starts_with("    at ") {
+            dim.clone()
+        } else {
+            normal.clone()
+        };
+
+        // simple timestamp/path highlighting by splitting chunks
+        let mut rest = l;
+        let mut emitted = false;
+        // timestamp like 12:34:56 or [12:34:56]
+        if rest.len() >= 8 {
+            let bytes = rest.as_bytes();
+            let looks_ts = (bytes.get(0).map(|c| c.is_ascii_digit()).unwrap_or(false)
+                && bytes.get(2) == Some(&b':') && bytes.get(5) == Some(&b':'))
+                || (bytes.get(0) == Some(&b'[') && bytes.get(3) == Some(&b':'));
+            if looks_ts {
+                let end = rest.find(' ').unwrap_or(rest.len().min(12));
+                job.append(&rest[..end], 0.0, ts.clone());
+                rest = &rest[end..];
+                emitted = true;
+            }
+        }
+        if !rest.is_empty() {
+            // highlight path-like tokens roughly
+            if rest.contains('/') || rest.contains(".java:") || rest.contains(".js:") || rest.contains(".rs:") {
+                // emit as fmt but keep (good enough without heavy parsing)
+                job.append(rest, 0.0, if emitted { fmt.clone() } else { fmt.clone() });
+            } else {
+                job.append(rest, 0.0, if emitted { fmt.clone() } else { fmt.clone() });
+            }
+        }
+        if line.ends_with('\n') {
+            job.append("\n", 0.0, normal.clone());
+        }
+        let _ = i;
+    }
+    if text.is_empty() { job.append("", 0.0, normal); }
+    ui.fonts(|f| f.layout_job(job))
+}
+
 pub struct PackBenchApp {
     tab: Tab,
     theme: ThemeMode,
@@ -851,19 +363,15 @@ pub struct PackBenchApp {
     script_kind_filter: Option<ScriptKind>,
     new_script_name: String,
     new_script_kind: ScriptKind,
-    show_kubejs_code: bool,
-    kube_builder_blocks: Vec<KubeBlock>,
-    kube_selected_block: Option<usize>,
-    kube_builder_output: String,
     kube_undo: Vec<KubeSnapshot>,
     kube_redo: Vec<KubeSnapshot>,
     kube_action_log: Vec<ActionLogEntry>,
     kube_history_limit: usize,
     kube_log_retention_minutes: u64,
     kube_last_edit_at: Option<std::time::Instant>,
-    kube_pending_snapshot_label: Option<String>,
     kube_last_snapshot_text: String,
-    kube_last_snapshot_blocks: String,
+    kube_show_shoots: bool,
+    kube_shoot_filter: String,
     ui: UiVisibility,
 
     // Quests
@@ -905,6 +413,14 @@ pub struct PackBenchApp {
     db_stats: crate::modpack::db::DbStats,
     db_filter: String,
     db_status: String,
+    crash_logs: Vec<PathBuf>,
+    selected_crash_log: Option<usize>,
+    crash_log_text: String,
+    crash_log_filter: String,
+    crash_logs_last_refresh: Option<std::time::Instant>,
+    probejs_ids: Vec<String>,
+    probejs_last_scan: Option<std::time::Instant>,
+    probejs_scan_path: Option<std::path::PathBuf>,
 
     // Quest art assets
     quest_asset_filter: String,
@@ -956,7 +472,6 @@ pub struct UiVisibility {
     pub dashboard_scanned: bool,
     pub kube_browser: bool,
     pub kube_editor: bool,
-    pub kube_builder: bool,
     pub kube_checker: bool,
     pub kube_history: bool,
     pub quests_browser: bool,
@@ -980,7 +495,6 @@ impl UiVisibility {
             dashboard_scanned: true,
             kube_browser: true,
             kube_editor: true,
-            kube_builder: true,
             kube_checker: true,
             kube_history: true,
             quests_browser: true,
@@ -1018,19 +532,15 @@ impl PackBenchApp {
             script_kind_filter: None,
             new_script_name: String::new(),
             new_script_kind: ScriptKind::Server,
-            show_kubejs_code: false,
-            kube_builder_blocks: default_kube_builder_blocks(),
-            kube_selected_block: None,
-            kube_builder_output: String::new(),
             kube_undo: Vec::new(),
             kube_redo: Vec::new(),
             kube_action_log: Vec::new(),
             kube_history_limit: 100,
             kube_log_retention_minutes: 120,
             kube_last_edit_at: None,
-            kube_pending_snapshot_label: None,
             kube_last_snapshot_text: String::new(),
-            kube_last_snapshot_blocks: String::new(),
+            kube_show_shoots: false,
+            kube_shoot_filter: String::new(),
             ui: UiVisibility::default_on(),
             quest_files: Vec::new(),
             selected_quest_file: None,
@@ -1069,6 +579,14 @@ impl PackBenchApp {
             db_stats: crate::modpack::db::DbStats::default(),
             db_filter: String::new(),
             db_status: String::new(),
+            crash_logs: Vec::new(),
+            selected_crash_log: None,
+            crash_log_text: String::new(),
+            crash_log_filter: String::new(),
+            crash_logs_last_refresh: None,
+            probejs_ids: Vec::new(),
+            probejs_last_scan: None,
+            probejs_scan_path: None,
             quest_asset_filter: String::new(),
             app_state,
             icon_texture_cache: std::collections::HashMap::new(),
@@ -1275,6 +793,8 @@ impl PackBenchApp {
         }
     }
 
+
+
     fn refresh_scanned_instances(&mut self) {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
@@ -1383,6 +903,87 @@ impl PackBenchApp {
         proj.scripts.get(idx).map(|s| s.path.clone())
     }
 
+    fn kube_snapshot(&self, label: impl Into<String>) -> KubeSnapshot {
+        KubeSnapshot {
+            script_text: self.script_text.clone(),
+            script_dirty: self.script_dirty,
+            label: label.into(),
+            ts: std::time::SystemTime::now(),
+        }
+    }
+
+    fn kube_sync_snapshot_baseline(&mut self) {
+        self.kube_last_snapshot_text = self.script_text.clone();
+    }
+
+    fn kube_push_undo(&mut self, label: impl Into<String>) {
+        let snap = self.kube_snapshot(label);
+        self.kube_undo.push(snap);
+        if self.kube_history_limit > 0 && self.kube_undo.len() > self.kube_history_limit {
+            let drop = self.kube_undo.len() - self.kube_history_limit;
+            self.kube_undo.drain(0..drop);
+        }
+        self.kube_redo.clear();
+        self.kube_sync_snapshot_baseline();
+    }
+
+    fn kube_apply_snapshot(&mut self, snap: KubeSnapshot) {
+        self.script_text = snap.script_text;
+        self.script_dirty = snap.script_dirty;
+        self.kube_sync_snapshot_baseline();
+        self.kube_last_edit_at = None;
+    }
+
+    fn kube_undo_action(&mut self) {
+        if let Some(snap) = self.kube_undo.pop() {
+            let redo = self.kube_snapshot(format!("Redo: {}", snap.label));
+            self.kube_redo.push(redo);
+            let label = snap.label.clone();
+            self.kube_apply_snapshot(snap);
+            self.status = format!("Undid: {}", label);
+            self.kube_log(format!("Undo: {}", label));
+        } else {
+            self.status = "Nothing to undo.".into();
+        }
+    }
+
+    fn kube_redo_action(&mut self) {
+        if let Some(snap) = self.kube_redo.pop() {
+            let undo = self.kube_snapshot(format!("Undo: {}", snap.label));
+            self.kube_undo.push(undo);
+            let label = snap.label.clone();
+            self.kube_apply_snapshot(snap);
+            self.status = format!("Redid: {}", label);
+            self.kube_log(format!("Redo: {}", label));
+        } else {
+            self.status = "Nothing to redo.".into();
+        }
+    }
+
+    fn kube_log(&mut self, message: impl Into<String>) {
+        self.kube_action_log.push(ActionLogEntry { ts: std::time::SystemTime::now(), message: message.into() });
+        self.kube_prune_logs();
+    }
+
+    fn kube_prune_logs(&mut self) {
+        let keep = std::time::Duration::from_secs(self.kube_log_retention_minutes.max(5) * 60);
+        let now = std::time::SystemTime::now();
+        self.kube_action_log.retain(|e| now.duration_since(e.ts).unwrap_or_default() <= keep);
+        if self.kube_action_log.len() > 2000 {
+            let drop = self.kube_action_log.len() - 2000;
+            self.kube_action_log.drain(0..drop);
+        }
+    }
+
+    fn kube_history_limit_clamp(&mut self) {
+        if self.kube_history_limit < 10 { self.kube_history_limit = 10; }
+        if self.kube_history_limit > 1000 { self.kube_history_limit = 1000; }
+        if self.kube_undo.len() > self.kube_history_limit {
+            let drop = self.kube_undo.len() - self.kube_history_limit;
+            self.kube_undo.drain(0..drop);
+        }
+    }
+
     fn save_current_script(&mut self) {
         let Some(path) = self.selected_script_path() else { self.status = "No script selected.".into(); return; };
         match std::fs::write(&path, &self.script_text) {
@@ -1395,35 +996,44 @@ impl PackBenchApp {
         let Some(mp) = self.modpack.as_ref() else { self.status = "Load a modpack first.".into(); return; };
         let Some(kube_root) = mp.kubejs.clone() else { self.status = "No kubejs folder found in modpack.".into(); return; };
         let name = self.new_script_name.trim();
-        if name.is_empty() { self.status = "Enter a script name.".into(); return; }
-        let (dir, template) = match self.new_script_kind {
-            ScriptKind::Server => ("server_scripts", SERVER_TEMPLATE),
-            ScriptKind::Startup => ("startup_scripts", STARTUP_TEMPLATE),
-            ScriptKind::Client => ("client_scripts", CLIENT_TEMPLATE),
-            _ => ("server_scripts", SERVER_TEMPLATE),
+        let (dir, default_name, ext, template) = match self.new_script_kind {
+            ScriptKind::Server => ("server_scripts", "main.js", "js", SERVER_TEMPLATE),
+            ScriptKind::Startup => ("startup_scripts", "main.js", "js", STARTUP_TEMPLATE),
+            ScriptKind::Client => ("client_scripts", "main.js", "js", CLIENT_TEMPLATE),
+            ScriptKind::Data => ("data/packbench/recipes", "example.json", "json", DATA_TEMPLATE),
+            _ => ("server_scripts", "main.js", "js", SERVER_TEMPLATE),
         };
-        let mut file_name = name.to_string();
-        if !file_name.ends_with(".js") { file_name.push_str(".js"); }
+        let mut file_name = if name.is_empty() { default_name.to_string() } else { name.to_string() };
+        if !file_name.contains('.') { file_name.push('.'); file_name.push_str(ext); }
+        let lname = file_name.to_lowercase();
+        let content = if self.new_script_kind == ScriptKind::Startup {
+            if lname.contains("block") { STARTUP_BLOCK_TEMPLATE.replace("__NAME__", &file_name) }
+            else if lname.contains("fluid") { STARTUP_FLUID_TEMPLATE.replace("__NAME__", &file_name) }
+            else if lname.contains("item") { STARTUP_ITEM_TEMPLATE.replace("__NAME__", &file_name) }
+            else { STARTUP_TEMPLATE.replace("__NAME__", &file_name) }
+        } else if self.new_script_kind == ScriptKind::Data && lname.contains("loot") {
+            DATA_LOOT_TEMPLATE.replace("__NAME__", &file_name)
+        } else {
+            template.replace("__NAME__", &file_name)
+        };
         let path = kube_root.join(dir).join(&file_name);
         if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
         if path.exists() { self.status = format!("File already exists: {}", path.display()); return; }
-        let content = template.replace("__NAME__", name);
         match std::fs::write(&path, &content) {
             Ok(_) => {
                 self.status = format!("Created {}", path.display());
                 self.new_script_name.clear();
-                // rescan
                 self.kube_project = scan_kubejs(&kube_root).ok();
-                // select new file
                 if let Some(proj) = &self.kube_project {
                     if let Some((i, _)) = proj.scripts.iter().enumerate().find(|(_, s)| s.path == path) {
                         self.selected_script = Some(i);
                         self.script_text = content;
                         self.script_dirty = false;
+                        self.kube_last_snapshot_text = self.script_text.clone();
                     }
                 }
             }
-            Err(e) => self.status = format!("Failed to create script: {e}"),
+            Err(e) => self.status = format!("Failed to create file: {e}"),
         }
     }
 
@@ -1580,11 +1190,12 @@ impl eframe::App for PackBenchApp {
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Dashboard, "Dashboard");
                 ui.selectable_value(&mut self.tab, Tab::KubeJs, "KubeJS");
-                ui.selectable_value(&mut self.tab, Tab::Quests, "FTBQuests");
+                ui.selectable_value(&mut self.tab, Tab::Quests, "Quests");
                 ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
                 ui.selectable_value(&mut self.tab, Tab::Items, "Items / Groups");
                 ui.selectable_value(&mut self.tab, Tab::PackTools, "Pack Tools");
                 ui.selectable_value(&mut self.tab, Tab::Database, "Database");
+                ui.selectable_value(&mut self.tab, Tab::CrashLogs, "Logs");
                 ui.separator();
                 ui.label("Modpack:");
                 ui.add(egui::TextEdit::singleline(&mut self.modpack_path_input).desired_width(360.0).hint_text("Path to Prism instance or minecraft folder"));
@@ -1639,6 +1250,7 @@ impl eframe::App for PackBenchApp {
                 Tab::Items => self.ui_items(ui),
                 Tab::PackTools => self.ui_pack_tools(ui),
                 Tab::Database => self.ui_database(ui),
+                Tab::CrashLogs => self.ui_crash_logs(ui),
             }
         });
     }
@@ -1669,6 +1281,7 @@ impl PackBenchApp {
     }
 
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Modpack Workspace");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1838,7 +1451,7 @@ impl PackBenchApp {
         let left_w = (total_w * 0.5).clamp(220.0, total_w - 220.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                egui::Resize::default().id_salt("saved_instances_resize").default_width(left_w).default_height(260.0).min_width(120.0).min_height(80.0).max_width(total_w - 120.0).show(ui, |ui| {
+                egui::Resize::default().id_salt("saved_instances_resize").default_width(left_w).default_height(260.0).min_width(120.0).min_height(80.0).max_width((total_w - 120.0).max(120.0)).show(ui, |ui| {
                     ui.group(|ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(egui::RichText::new("Saved instances").strong());
@@ -1905,6 +1518,7 @@ impl PackBenchApp {
                         }
                     });
                 });
+
             });
         });
 
@@ -1949,8 +1563,321 @@ impl PackBenchApp {
                 }
             });
         });
+
         }
+        } // dashboard_instances
+        }); // dashboard ScrollArea
+    }
+
+    fn refresh_probejs_ids(&mut self, force: bool) {
+        // ProbeJS dump: kubejs/probe/generated/globals.d.ts (contains type Item/Block/Fluid unions)
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(mp) = &self.modpack {
+            roots.push(mp.root.clone());
+            roots.push(mp.minecraft.clone());
+        } else {
+            let raw = self.modpack_path_input.trim().trim_matches('"').to_string();
+            if !raw.is_empty() { roots.push(PathBuf::from(raw)); }
         }
+        // Also check common CurseForge instance path hint not required; roots cover loaded instance.
+        let mut probe_file: Option<PathBuf> = None;
+        for root in &roots {
+            let cand = root.join("kubejs").join("probe").join("generated").join("globals.d.ts");
+            if cand.is_file() { probe_file = Some(cand); break; }
+            // some layouts keep kubejs under minecraft/
+            let cand2 = root.join("minecraft").join("kubejs").join("probe").join("generated").join("globals.d.ts");
+            if cand2.is_file() { probe_file = Some(cand2); break; }
+        }
+        let Some(path) = probe_file else {
+            // Keep previous IDs if we already had them; just record no-path.
+            if force { self.status = "ProbeJS globals.d.ts not found (expected kubejs/probe/generated/globals.d.ts).".into(); }
+            return;
+        };
+
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if !force {
+            if self.probejs_scan_path.as_ref() == Some(&path) {
+                // rescan at most every 10s, and only if file changed or never scanned
+                let recent = self.probejs_last_scan.map(|t| t.elapsed() < std::time::Duration::from_secs(10)).unwrap_or(false);
+                if recent { return; }
+            }
+        }
+
+        // Parse type unions for Item/Block/Fluid. File is big; scan line-by-line.
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => { if force { self.status = format!("Failed to read ProbeJS dump: {e}"); } return; }
+        };
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(file);
+        let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut wanted: Option<&'static str> = None;
+        let mut buf = String::new();
+        let mut in_union = false;
+        for line in reader.lines().flatten() {
+            let trimmed = line.trim_start();
+            if !in_union {
+                if trimmed.starts_with("type Item ") { wanted = Some("item"); in_union = true; buf.clear(); buf.push_str(trimmed); }
+                else if trimmed.starts_with("type Block ") { wanted = Some("block"); in_union = true; buf.clear(); buf.push_str(trimmed); }
+                else if trimmed.starts_with("type Fluid ") { wanted = Some("fluid"); in_union = true; buf.clear(); buf.push_str(trimmed); }
+                else { continue; }
+            } else {
+                buf.push_str(trimmed);
+            }
+
+            // Extract quoted ids from current buffer chunk.
+            let mut i = 0usize;
+            let bytes = buf.as_bytes();
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if let Some(rel_end) = buf[i+1..].find('"') {
+                        let end = i + 1 + rel_end;
+                        let id = &buf[i+1..end];
+                        // keep namespaced ids only
+                        if id.contains(':') && !id.contains(' ') {
+                            // skip obviously non-registry recipe-like ids in Item type? Item/Block/Fluid unions are registry ids.
+                            ids.insert(id.to_string());
+                        }
+                        i = end + 1;
+                        continue;
+                    } else {
+                        // unmatched quote; keep tail
+                        buf = buf[i..].to_string();
+                        // continue reading lines
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if !buf.is_empty() && !buf.ends_with('"') {
+                // if no dangling quote, clear buffer to avoid growth; but dangling quote case handled above
+                if !buf.contains('"') { buf.clear(); }
+            }
+
+            if in_union && trimmed.ends_with(';') {
+                in_union = false;
+                wanted = None;
+                buf.clear();
+            }
+        }
+
+        self.probejs_ids = ids.into_iter().collect();
+        self.probejs_last_scan = Some(std::time::Instant::now());
+        self.probejs_scan_path = Some(path.clone());
+        if force || self.status.is_empty() {
+            self.status = format!("ProbeJS: loaded {} ids from {}", self.probejs_ids.len(), path.display());
+        }
+    }
+
+    fn refresh_crash_logs(&mut self) {
+        let previously_selected = self.selected_crash_log.and_then(|i| self.crash_logs.get(i).cloned());
+        self.crash_logs.clear();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(mp) = &self.modpack {
+            roots.push(mp.minecraft.clone());
+            roots.push(mp.root.clone());
+        } else {
+            let raw = self.modpack_path_input.trim().trim_matches('"').to_string();
+            if !raw.is_empty() { roots.push(PathBuf::from(raw)); }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for root in roots {
+            let candidates = [root.join("crash-reports"), root.join("logs"), root.clone()];
+            for dir in candidates {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if !p.is_file() { continue; }
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                        let is_log = name.ends_with(".log") || name.ends_with(".txt");
+                        let looks_crashy = name.contains("crash") || name.contains("latest") || name.contains("debug") || name.contains("kubejs");
+                        if is_log && (looks_crashy || dir.file_name().and_then(|s| s.to_str()).unwrap_or("").contains("crash")) {
+                            let key = p.to_string_lossy().to_string();
+                            if seen.insert(key) { self.crash_logs.push(p); }
+                        }
+                    }
+                }
+            }
+        }
+        self.crash_logs.sort_by(|a, b| {
+            let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+            let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+            mb.cmp(&ma).then_with(|| a.cmp(b))
+        });
+
+        // Preserve selection if possible.
+        if let Some(prev) = previously_selected {
+            if let Some((i, _)) = self.crash_logs.iter().enumerate().find(|(_, p)| *p == &prev) {
+                self.selected_crash_log = Some(i);
+            } else if !self.crash_logs.is_empty() {
+                self.selected_crash_log = Some(0);
+                self.load_selected_crash_log();
+            } else {
+                self.selected_crash_log = None;
+                self.crash_log_text.clear();
+            }
+        } else if !self.crash_logs.is_empty() {
+            self.selected_crash_log = Some(0);
+            self.load_selected_crash_log();
+        } else {
+            self.selected_crash_log = None;
+            self.crash_log_text.clear();
+        }
+
+        // Reload selected log content (keeps view up to date for active log files).
+        if self.selected_crash_log.is_some() {
+            self.load_selected_crash_log();
+        }
+
+        self.crash_logs_last_refresh = Some(std::time::Instant::now());
+        self.status = format!("Found {} log file(s).", self.crash_logs.len());
+    }
+
+    fn load_selected_crash_log(&mut self) {
+        self.crash_log_text.clear();
+        let Some(idx) = self.selected_crash_log else { return; };
+        let Some(path) = self.crash_logs.get(idx).cloned() else { return; };
+        match std::fs::read_to_string(&path) {
+            Ok(mut text) => {
+                const MAX: usize = 400_000;
+                if text.len() > MAX {
+                    let tail = text.split_off(text.len().saturating_sub(MAX));
+                    text = format!("[truncated to last {} bytes]\\n{}", MAX, tail);
+                }
+                self.crash_log_text = text;
+            }
+            Err(e) => {
+                self.crash_log_text = format!("Failed to read {}: {e}", path.display());
+            }
+        }
+    }
+
+    fn ui_crash_logs(&mut self, ui: &mut egui::Ui) {
+        // Auto-refresh logs periodically while tab is open.
+        let should_refresh = self.crash_logs_last_refresh
+            .map(|t| t.elapsed() > std::time::Duration::from_secs(3))
+            .unwrap_or(true);
+        if should_refresh {
+            self.refresh_crash_logs();
+        }
+
+        ui.horizontal(|ui| {
+            ui.heading("Logs");
+            if ui.button("Refresh now").clicked() { self.refresh_crash_logs(); }
+            ui.small(egui::RichText::new("auto-refreshes every 3s").weak());
+            if let Some(idx) = self.selected_crash_log {
+                if let Some(p) = self.crash_logs.get(idx) {
+                    if ui.button("Open file location").clicked() { open_file_location(p); }
+                    if ui.button("Copy path").clicked() { ui.ctx().copy_text(p.display().to_string()); self.status = "Copied log path.".into(); }
+                }
+            }
+        });
+        ui.small("Scans crash-reports/ and logs/ in the loaded instance. Select text in the log, then use Search selection online.");
+        ui.add_space(6.0);
+
+        let mut refresh = false;
+        let mut open_idx: Option<usize> = None;
+        egui::SidePanel::left("crash_logs_list").resizable(true).default_width(320.0).width_range(180.0..=700.0).show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                ui.text_edit_singleline(&mut self.crash_log_filter);
+            });
+            if self.crash_logs.is_empty() {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("No logs loaded. Click Refresh.").weak());
+            }
+            egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
+                let filter = self.crash_log_filter.to_lowercase();
+                let mut groups: std::collections::BTreeMap<String, Vec<(usize, String)>> = std::collections::BTreeMap::new();
+                for (i, pth) in self.crash_logs.iter().enumerate() {
+                    let name = pth.file_name().and_then(|s| s.to_str()).unwrap_or("(file)").to_string();
+                    let rel = pth.parent().and_then(|pp| pp.file_name()).and_then(|s| s.to_str()).unwrap_or("(root)").to_string();
+                    let label = format!("{}/{}", rel, name);
+                    if !filter.is_empty() && !label.to_lowercase().contains(&filter) && !name.to_lowercase().contains(&filter) { continue; }
+                    groups.entry(rel).or_default().push((i, name));
+                }
+                for (group, items) in groups {
+                    let header = format!("📁 {} ({})", group, items.len());
+                    egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for (i, name) in items {
+                                let selected = self.selected_crash_log == Some(i);
+                                if ui.selectable_label(selected, egui::RichText::new(format!("log {}", name)).monospace()).clicked() { open_idx = Some(i); }
+                            }
+                        });
+                }
+            });
+        });
+        if let Some(i) = open_idx { self.selected_crash_log = Some(i); self.load_selected_crash_log(); }
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            let selected_path = self.selected_crash_log.and_then(|i| self.crash_logs.get(i)).cloned();
+            if let Some(path) = selected_path {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(path.display().to_string()).monospace());
+                });
+                let mut search_query = String::new();
+                // capture selection from a read-only textedit
+                let mut text_for_display = self.crash_log_text.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("Tip: select a line/error text, right-click/copy not required; use buttons below.");
+                    if ui.button("Search selected/first error online").clicked() {
+                        // fallback: pick a useful line
+                        let q = self.crash_log_text.lines()
+                            .find(|l| l.contains("Exception") || l.contains("ERROR") || l.contains("Caused by:") || l.contains("Mixin"))
+                            .unwrap_or("minecraft crash log")
+                            .trim()
+                            .chars().take(220).collect::<String>();
+                        let url = format!("https://duckduckgo.com/?q={}", url_encode_query(&q));
+                        let _ = open::that(url);
+                        self.status = "Opened web search for log line.".into();
+                    }
+                    if ui.button("Copy visible log").clicked() {
+                        ui.ctx().copy_text(self.crash_log_text.clone());
+                        self.status = "Copied log text.".into();
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::both().auto_shrink([false,false]).show(ui, |ui| {
+                    let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| log_syntax_layouter(ui, text, wrap_width);
+                    let output = egui::TextEdit::multiline(&mut text_for_display)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(30)
+                        .code_editor()
+                        .layouter(&mut layouter)
+                        .show(ui);
+                    // if user selected text, show a quick search button
+                    if let Some(cursor) = output.cursor_range {
+                        let [min, max] = [cursor.primary.ccursor.index.min(cursor.secondary.ccursor.index), cursor.primary.ccursor.index.max(cursor.secondary.ccursor.index)];
+                        if max > min {
+                            let selected: String = self.crash_log_text.chars().skip(min).take((max-min).min(500)).collect();
+                            let selected = selected.trim().to_string();
+                            if !selected.is_empty() {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new("Selection:").strong());
+                                    ui.monospace(selected.chars().take(120).collect::<String>());
+                                    if ui.button("Search selection online").clicked() {
+                                        let url = format!("https://duckduckgo.com/?q={}", url_encode_query(&selected));
+                                        let _ = open::that(url);
+                                        self.status = "Opened web search for selected log text.".into();
+                                    }
+                                    if ui.button("Copy selection").clicked() {
+                                        ui.ctx().copy_text(selected.clone());
+                                        self.status = "Copied selection.".into();
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+            } else {
+                ui.label("No crash/log file selected.");
+                ui.small("Click Refresh to scan the loaded instance for crash-reports/logs.");
+            }
+        });
     }
 
     fn ui_kubejs(&mut self, ui: &mut egui::Ui) {
@@ -1960,14 +1887,10 @@ impl PackBenchApp {
                 ui.label(format!("({} files)", proj.scripts.len()));
                 ui.label(format!("Root: {}", proj.root.display()));
             }
-            ui.separator();
-            let label = if self.show_kubejs_code { "Show visual builder" } else { "Show code editor" };
-            if ui.button(label).clicked() { self.show_kubejs_code = !self.show_kubejs_code; }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("kube_view").selected_text("⚙ View").show_ui(ui, |ui| {
-                    ui.checkbox(&mut self.ui.kube_browser, "Script browser");
+                    ui.checkbox(&mut self.ui.kube_browser, "File tree");
                     ui.checkbox(&mut self.ui.kube_editor, "Code editor");
-                    ui.checkbox(&mut self.ui.kube_builder, "Visual builder");
                     ui.checkbox(&mut self.ui.kube_checker, "Diagnostics/checker");
                     ui.checkbox(&mut self.ui.kube_history, "History / undo");
                     if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
@@ -1998,34 +1921,63 @@ impl PackBenchApp {
                 ui.selectable_value(&mut self.script_kind_filter, Some(ScriptKind::Asset), "assets");
             });
             ui.separator();
-            ui.label("New script:");
+            ui.label("New file:");
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("new_kind")
-                    .selected_text(self.new_script_kind.label())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.new_script_kind, ScriptKind::Server, "server");
-                        ui.selectable_value(&mut self.new_script_kind, ScriptKind::Startup, "startup");
-                        ui.selectable_value(&mut self.new_script_kind, ScriptKind::Client, "client");
-                    });
                 ui.text_edit_singleline(&mut self.new_script_name);
-                if ui.button("Create").clicked() {
+                let mut pick_kind: Option<(ScriptKind, &'static str)> = None;
+                egui::ComboBox::from_id_salt("new_kind")
+                    .selected_text("＋ New file")
+                    .show_ui(ui, |ui| {
+                        ui.label(egui::RichText::new("Server / Client").small().weak());
+                        if ui.selectable_label(false, "Server script (.js)").clicked() { pick_kind = Some((ScriptKind::Server, "main.js")); }
+                        if ui.selectable_label(false, "Client script (.js)").clicked() { pick_kind = Some((ScriptKind::Client, "main.js")); }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Startup file types").small().weak());
+                        if ui.selectable_label(false, "Startup script (main.js)").clicked() { pick_kind = Some((ScriptKind::Startup, "main.js")); }
+                        if ui.selectable_label(false, "Startup: custom item (items.js)").clicked() { pick_kind = Some((ScriptKind::Startup, "items.js")); }
+                        if ui.selectable_label(false, "Startup: custom block (blocks.js)").clicked() { pick_kind = Some((ScriptKind::Startup, "blocks.js")); }
+                        if ui.selectable_label(false, "Startup: custom fluid (fluids.js)").clicked() { pick_kind = Some((ScriptKind::Startup, "fluids.js")); }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Data / Datapack (kubejs/data)").small().weak());
+                        if ui.selectable_label(false, "Data recipe (.json)").clicked() { pick_kind = Some((ScriptKind::Data, "example.json")); }
+                        if ui.selectable_label(false, "Data loot table (.json)").clicked() { pick_kind = Some((ScriptKind::Data, "loot_table.json")); }
+                    });
+                if let Some((kind, default_name)) = pick_kind {
+                    self.new_script_kind = kind;
+                    if self.new_script_name.trim().is_empty() { self.new_script_name = default_name.to_string(); }
                     do_create_script = true;
                 }
             });
+            ui.small("Pick a type to create. Name is used for the file (defaults if empty).");
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
                 let filter = self.script_filter.to_lowercase();
                 let kind_filter = self.script_kind_filter.clone();
-                for (i, s) in proj.scripts.iter().enumerate() {
+                let mut groups: std::collections::BTreeMap<String, Vec<(usize, String)>> = std::collections::BTreeMap::new();
+                for (i, sfile) in proj.scripts.iter().enumerate() {
                     if let Some(kind) = &kind_filter {
-                        if &s.kind != kind { continue; }
+                        if &sfile.kind != kind { continue; }
                     }
-                    if !filter.is_empty() && !s.rel.to_lowercase().contains(&filter) { continue; }
-                    let label = format!("[{}] {}", s.kind.label(), s.rel);
-                    let selected = self.selected_script == Some(i);
-                    if ui.selectable_label(selected, label).clicked() {
-                        open_script = Some(i);
-                    }
+                    if !filter.is_empty() && !sfile.rel.to_lowercase().contains(&filter) { continue; }
+                    let parts: Vec<&str> = sfile.rel.split('/').collect();
+                    let group = if parts.len() > 1 { parts[..parts.len()-1].join("/") } else { "(root)".to_string() };
+                    let label = parts.last().unwrap_or(&sfile.rel.as_str()).to_string();
+                    groups.entry(group).or_default().push((i, label));
+                }
+                for (group, items) in groups {
+                    let header = format!("📁 {} ({})", group, items.len());
+                    egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
+                        .default_open(!filter.is_empty() || group.starts_with("server_scripts") || group.starts_with("startup_scripts") || group.starts_with("data"))
+                        .show(ui, |ui| {
+                            for (i, label) in items {
+                                let selected = self.selected_script == Some(i);
+                                let icon = if label.ends_with(".js") { "js" } else if label.ends_with(".json") { "{}" } else { "•" };
+                                let text = format!("{} {}", icon, label);
+                                if ui.selectable_label(selected, egui::RichText::new(text).monospace()).clicked() {
+                                    open_script = Some(i);
+                                }
+                            }
+                        });
                 }
             });
         });
@@ -2041,15 +1993,11 @@ impl PackBenchApp {
                         self.selected_script = Some(i);
                         self.script_text = text.clone();
                         self.script_dirty = false;
-                        self.kube_builder_blocks = parse_recipe_blocks_from_script(&text);
-                        self.kube_selected_block = None;
                         self.kube_undo.clear();
                         self.kube_redo.clear();
                         self.kube_last_snapshot_text = self.script_text.clone();
-                        self.kube_last_snapshot_blocks = format!("{:?}", self.kube_builder_blocks);
-                        self.kube_pending_snapshot_label = None;
                         self.kube_last_edit_at = None;
-                        self.kube_log(format!("Opened script {} ({} recipe blocks parsed)", s.rel, self.kube_builder_blocks.len()));
+                        self.kube_log(format!("Opened script {}", s.rel));
                         self.status = format!("Opened {}", s.rel);
                     }
                     Err(e) => {
@@ -2064,35 +2012,31 @@ impl PackBenchApp {
                 .and_then(|i| proj.scripts.get(i))
                 .map(|s| s.rel.clone())
                 .unwrap_or_else(|| "(no file selected)".to_string());
-            ui.horizontal(|ui| {
+
+            let diagnostics = analyze_kube_script(&self.script_text);
+            let error_count = diagnostics.iter().filter(|d| d.level == "error").count();
+            let warn_count = diagnostics.iter().filter(|d| d.level == "warn").count();
+
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(&selected_name).strong());
                 if self.script_dirty { ui.colored_label(egui::Color32::YELLOW, "modified"); }
+                ui.separator();
                 if ui.button("Undo").clicked() { self.kube_undo_action(); }
                 if ui.button("Redo").clicked() { self.kube_redo_action(); }
                 if ui.button("Save").clicked() { self.save_current_script(); }
-                if ui.button("Reload from disk").clicked() {
+                if ui.button("Reload").clicked() {
                     if let Some(i) = self.selected_script {
                         if let Some(s) = proj.scripts.get(i) {
                             if let Ok(text) = std::fs::read_to_string(&s.path) {
                                 self.kube_push_undo("Before reload from disk");
                                 self.script_text = text.clone();
                                 self.script_dirty = false;
-                                self.kube_builder_blocks = parse_recipe_blocks_from_script(&text);
-                                self.kube_selected_block = None;
                                 self.kube_sync_snapshot_baseline();
-                                self.kube_log(format!("Reloaded {} from disk ({} recipe blocks parsed)", s.rel, self.kube_builder_blocks.len()));
+                                self.kube_log(format!("Reloaded {} from disk", s.rel));
                                 self.status = format!("Reloaded {}", s.rel);
                             }
                         }
                     }
-                }
-                if ui.button("Parse script -> builder").clicked() {
-                    self.kube_push_undo("Parse script into builder");
-                    self.kube_builder_blocks = parse_recipe_blocks_from_script(&self.script_text);
-                    self.kube_selected_block = None;
-                    self.kube_sync_snapshot_baseline();
-                    self.kube_log(format!("Parsed script into {} recipe blocks", self.kube_builder_blocks.len()));
-                    self.status = format!("Parsed {} recipe block(s) from script.", self.kube_builder_blocks.len());
                 }
                 if ui.button("Open folder").clicked() {
                     if let Some(i) = self.selected_script {
@@ -2101,554 +2045,314 @@ impl PackBenchApp {
                         }
                     }
                 }
-                if ui.button("Open file location").clicked() {
+                if ui.button("File location").clicked() {
                     if let Some(i) = self.selected_script {
                         if let Some(s) = proj.scripts.get(i) {
                             open_file_location(&s.path);
                         }
                     }
                 }
-            });
-            ui.separator();
+                ui.separator();
+                let shoots_label = if self.kube_show_shoots { "Hide Shoots" } else { "Shoots (^)" };
+                if ui.button(shoots_label).clicked() { self.kube_show_shoots = !self.kube_show_shoots; }
 
-            if self.show_kubejs_code {
-                if self.ui.kube_editor {
-                    self.ui_kubejs_code_editor(ui, &selected_name);
+                let checker_label = if self.ui.kube_checker { "Hide Checker" } else { "Checker" };
+                let checker_btn = if error_count > 0 {
+                    egui::Button::new(egui::RichText::new(format!("{} ({})", checker_label, error_count)).color(egui::Color32::from_rgb(255, 140, 140)))
+                } else if warn_count > 0 {
+                    egui::Button::new(egui::RichText::new(format!("{} ({})", checker_label, warn_count)).color(egui::Color32::from_rgb(255, 210, 120)))
                 } else {
-                    ui.label("Code editor hidden (enable in ⚙ View).");
-                }
-            } else {
-                if self.ui.kube_builder {
-                    self.ui_kubejs_builder(ui);
-                } else {
-                    ui.label("Visual builder hidden (enable in ⚙ View).");
-                }
+                    egui::Button::new(checker_label)
+                };
+                if ui.add(checker_btn).clicked() { self.ui.kube_checker = !self.ui.kube_checker; }
+
+                let history_label = if self.ui.kube_history { "Hide History" } else { "History" };
+                if ui.button(history_label).clicked() { self.ui.kube_history = !self.ui.kube_history; }
+            });
+
+            if self.ui.kube_checker {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Basic checker").strong());
+                        ui.small("Lightweight checks (brackets/strings/common KubeJS wrapper hints).");
+                        if error_count > 0 {
+                            ui.colored_label(egui::Color32::from_rgb(255, 120, 120), format!("{} error(s)", error_count));
+                        } else if warn_count > 0 {
+                            ui.colored_label(egui::Color32::from_rgb(255, 210, 120), format!("{} warning(s)", warn_count));
+                        } else {
+                            ui.colored_label(egui::Color32::from_rgb(120, 220, 140), "No basic syntax issues found.");
+                        }
+                    });
+                    egui::ScrollArea::vertical().id_salt("kube_diag_scroll").max_height(90.0).show(ui, |ui| {
+                        for d in &diagnostics {
+                            let prefix = match d.level { "error" => "ERROR", "warn" => "WARN", _ => "OK" };
+                            let color = match d.level {
+                                "error" => egui::Color32::from_rgb(255, 120, 120),
+                                "warn" => egui::Color32::from_rgb(255, 210, 120),
+                                _ => egui::Color32::from_rgb(120, 220, 140),
+                            };
+                            let line = if d.line > 0 { format!("line {}: ", d.line) } else { String::new() };
+                            ui.colored_label(color, format!("[{}] {}{}", prefix, line, d.message));
+                        }
+                    });
+                });
             }
 
             if self.ui.kube_history {
                 self.kube_history_panel(ui);
             }
+
+            ui.separator();
+
+            if self.ui.kube_editor {
+                self.ui_kubejs_code_editor(ui, &selected_name, &diagnostics);
+            } else {
+                ui.label("Code editor hidden (enable in ⚙ View).");
+            }
         });
     }
 
-    fn ui_kubejs_code_editor(&mut self, ui: &mut egui::Ui, selected_name: &str) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Snippets:");
-            if ui.button("Recipe event").clicked() { self.insert_snippet(SNIPPET_RECIPE_EVENT); }
-            if ui.button("Shaped").clicked() { self.insert_snippet(SNIPPET_SHAPED); }
-            if ui.button("Shapeless").clicked() { self.insert_snippet(SNIPPET_SHAPELESS); }
-            if ui.button("Smelting").clicked() { self.insert_snippet(SNIPPET_SMELTING); }
-            if ui.button("Remove").clicked() { self.insert_snippet(SNIPPET_REMOVE); }
-            if ui.button("Startup item").clicked() { self.insert_snippet(SNIPPET_STARTUP_ITEM); }
-            ui.separator();
-            if ui.button("Parse script -> builder").clicked() {
-                self.kube_push_undo("Parse script into builder");
-                self.kube_builder_blocks = parse_recipe_blocks_from_script(&self.script_text);
-                self.kube_selected_block = None;
-                self.kube_sync_snapshot_baseline();
-                self.kube_log(format!("Parsed script into {} recipe blocks", self.kube_builder_blocks.len()));
-                self.status = format!("Parsed {} recipe block(s) from script.", self.kube_builder_blocks.len());
-            }
-        });
-        ui.separator();
-
-        let diagnostics = analyze_kube_script(&self.script_text);
-        let error_count = diagnostics.iter().filter(|d| d.level == "error").count();
-        let warn_count = diagnostics.iter().filter(|d| d.level == "warn").count();
-
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.monospace("EDITOR");
-                ui.separator();
-                ui.label(egui::RichText::new(selected_name).monospace());
-                if self.script_dirty { ui.colored_label(egui::Color32::YELLOW, "●"); }
-                ui.separator();
-                let line_count = self.script_text.lines().count().max(1);
-                ui.small(format!("Lines: {}   Chars: {}", line_count, self.script_text.chars().count()));
-                if error_count > 0 {
-                    ui.colored_label(egui::Color32::from_rgb(255, 120, 120), format!("{} error(s)", error_count));
-                } else if warn_count > 0 {
-                    ui.colored_label(egui::Color32::from_rgb(255, 210, 120), format!("{} warning(s)", warn_count));
-                } else {
-                    ui.colored_label(egui::Color32::from_rgb(120, 220, 140), "basic checks OK");
-                }
-            });
-            ui.separator();
-            egui::ScrollArea::both().auto_shrink([false, false]).id_salt("kube_code_editor").max_height(360.0).show(ui, |ui| {
-                let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| kubejs_syntax_layouter(ui, text, wrap_width);
-                let response = ui.add(
-                    egui::TextEdit::multiline(&mut self.script_text)
-                        .font(egui::TextStyle::Monospace)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .lock_focus(true)
-                        .desired_rows(24)
-                        .layouter(&mut layouter)
-                );
-                if response.changed() {
-                    if self.kube_last_edit_at.map(|t| t.elapsed() > std::time::Duration::from_secs(2)).unwrap_or(true) {
-                        self.kube_push_undo("Edit script text");
-                    } else {
-                        self.kube_last_edit_at = Some(std::time::Instant::now());
-                    }
-                    self.script_dirty = true;
-                }
-            });
-        });
-
-        if self.ui.kube_checker {
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("Basic checker").strong());
-        ui.small("Lightweight checks (brackets/strings/common KubeJS wrapper hints). Not a full JavaScript parser.");
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("kube_diag_scroll").max_height(140.0).show(ui, |ui| {
-                for d in diagnostics {
-                    let prefix = match d.level { "error" => "ERROR", "warn" => "WARN", _ => "OK" };
-                    let color = match d.level {
-                        "error" => egui::Color32::from_rgb(255, 120, 120),
-                        "warn" => egui::Color32::from_rgb(255, 210, 120),
-                        _ => egui::Color32::from_rgb(120, 220, 140),
-                    };
-                    let line = if d.line > 0 { format!("line {}: ", d.line) } else { String::new() };
-                    ui.colored_label(color, format!("[{}] {}{}", prefix, line, d.message));
-                }
-            });
-        });
-        }
-    }
-
-    fn ui_kubejs_builder(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Visual recipe builder (drag-and-drop blocks)").strong());
-        ui.small("Drag a recipe type from the palette into the builder, or click Add. Drag block handles to reorder. Each recipe type has its own fields.");
-        ui.add_space(4.0);
-
-        let mut add_kind: Option<KubeBlockKind> = None;
-        let mut palette_drag_kind: Option<KubeBlockKind> = None;
-
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Recipe palette").strong());
-            ui.small("Drag a card into the builder area below, or click it to add.");
-            ui.horizontal_wrapped(|ui| {
-                for kind in KubeBlockKind::palette() {
-                    let id = ui.make_persistent_id(("kube_palette", kind.label()));
-                    let resp = ui.dnd_drag_source(id, kind.clone(), |ui| {
-                        let _ = ui.add(egui::Button::new(kind.label()).min_size(egui::vec2(130.0, 28.0)));
-                    }).response;
-                    if resp.clicked() { add_kind = Some(kind.clone()); }
-                    if resp.dragged() { palette_drag_kind = Some(kind.clone()); }
-                    resp.on_hover_text("Drag into builder or click to add");
-                }
-            });
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Generate script").clicked() {
-                self.kube_builder_output = generate_kube_script(&self.kube_builder_blocks);
-                self.kube_log(format!("Generated script preview from {} builder block(s)", self.kube_builder_blocks.len()));
-                self.status = "Generated KubeJS script from builder blocks.".into();
-            }
-            if ui.button("Insert into editor").clicked() {
-                let out = generate_kube_script(&self.kube_builder_blocks);
-                self.insert_snippet(&out);
-                self.status = "Inserted generated builder script into code editor.".into();
-            }
-            if ui.button("Replace editor with generated").clicked() {
-                self.kube_push_undo("Replace editor with generated builder script");
-                let out = generate_kube_script(&self.kube_builder_blocks);
-                self.script_text = out;
-                self.script_dirty = true;
-                self.kube_sync_snapshot_baseline();
-                self.kube_log("Replaced editor content with generated builder script");
-                self.status = "Replaced editor content with generated builder script.".into();
-            }
-            if ui.button("Copy generated").clicked() {
-                let out = generate_kube_script(&self.kube_builder_blocks);
-                ui.ctx().copy_text(out);
-                self.kube_log("Copied generated KubeJS script");
-                self.status = "Copied generated KubeJS script.".into();
-            }
-            if ui.button("Clear blocks").clicked() {
-                if !self.kube_builder_blocks.is_empty() {
-                    self.kube_push_undo("Clear builder blocks");
-                    self.kube_builder_blocks.clear();
-                    self.kube_selected_block = None;
-                    self.kube_log("Cleared builder blocks");
-                }
-            }
-        });
-
-        if let Some(kind) = add_kind {
-            self.kube_push_undo(format!("Add {} block", kind.label()));
-            self.kube_builder_blocks.push(KubeBlock::new(kind.clone()));
-            self.kube_selected_block = Some(self.kube_builder_blocks.len().saturating_sub(1));
-            self.kube_log(format!("Added recipe block: {}", kind.label()));
-        }
-
-        ui.separator();
-
-        let mut move_up: Option<usize> = None;
-        let mut move_down: Option<usize> = None;
-        let mut delete_idx: Option<usize> = None;
-        let mut duplicate_idx: Option<usize> = None;
-        let mut drop_insert: Option<(usize, KubeBlock)> = None;
-        let mut drag_reorder: Option<(usize, usize)> = None; // from, to
-
-        let builder_frame = egui::Frame::group(ui.style()).inner_margin(8.0);
-        builder_frame.show(ui, |ui| {
-            ui.label(egui::RichText::new("Recipe builder").strong());
-            ui.small("Drop palette recipes here. Reorder blocks by dragging the ☰ handle.");
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("kube_builder_scroll").show(ui, |ui| {
-                if self.kube_builder_blocks.is_empty() {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 80.0), egui::Sense::hover());
-                    ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Inside);
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Drop a recipe block here", egui::FontId::proportional(16.0), egui::Color32::from_gray(150));
-                    if resp.hovered() {
-                        if let Some(kind) = palette_drag_kind.clone() {
-                            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_palette_drop_kind"), kind));
-                        }
-                    }
-                }
-
-                let mut i = 0usize;
-                while i < self.kube_builder_blocks.len() {
-                    let block_title = self.kube_builder_blocks[i].title().to_string();
-                    let selected = self.kube_selected_block == Some(i);
-                    let block_id = ui.make_persistent_id(("kube_block", i, block_title.clone()));
-
-                    // Drop target before block
-                    let drop_resp = ui.interact(ui.available_rect_before_wrap().shrink2(egui::vec2(0.0, 0.0)), ui.make_persistent_id(("kube_drop_before", i)), egui::Sense::hover());
-                    let _ = drop_resp;
-
-                    let mut frame = egui::Frame::group(ui.style());
-                    frame = frame.stroke(if selected { egui::Stroke::new(1.0, egui::Color32::from_rgb(120,200,255)) } else { egui::Stroke::new(1.0, egui::Color32::from_gray(70)) });
-                    frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // drag handle
-                            let handle = ui.add(egui::Label::new(egui::RichText::new("☰").strong()).sense(egui::Sense::drag()));
-                            if handle.drag_started() {
-                                ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_drag_from"), i));
-                            }
-                            if handle.dragged() {
-                                ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_drag_from"), i));
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                            }
-                            handle.on_hover_text("Drag to reorder");
-
-                            if ui.selectable_label(selected, egui::RichText::new(format!("{}  #{}", block_title, i + 1)).strong()).clicked() {
-                                self.kube_selected_block = Some(i);
-                            }
-                            if ui.small_button("Up").clicked() { move_up = Some(i); }
-                            if ui.small_button("Down").clicked() { move_down = Some(i); }
-                            if ui.small_button("Duplicate").clicked() { duplicate_idx = Some(i); }
-                            if ui.small_button("Delete").clicked() { delete_idx = Some(i); }
-                        });
-
-                        // if dragging over this block, mark as potential target
-                        let block_rect = ui.min_rect();
-                        if let Some(pointer) = ui.ctx().pointer_hover_pos() {
-                            if block_rect.expand(4.0).contains(pointer) {
-                                if ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_from"))).is_some() {
-                                    ui.painter().rect_stroke(block_rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(120,200,255)), egui::StrokeKind::Inside);
-                                    ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_drag_to"), i));
-                                }
-                                if ui.ctx().memory(|m| m.data.get_temp::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"))).is_some() {
-                                    ui.painter().rect_stroke(block_rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(120,220,140)), egui::StrokeKind::Inside);
-                                    ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_palette_drop_index"), i));
-                                }
-                            }
-                        }
-
-                        let b = &mut self.kube_builder_blocks[i];
-                        match b.kind.clone() {
-                            KubeBlockKind::Shaped => {
-                                ui.small("3x3 crafting grid. Use one-letter keys and map them to item IDs.");
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                    ui.label("Row 1"); ui.text_edit_singleline(&mut b.pattern[0]); ui.end_row();
-                                    ui.label("Row 2"); ui.text_edit_singleline(&mut b.pattern[1]); ui.end_row();
-                                    ui.label("Row 3"); ui.text_edit_singleline(&mut b.pattern[2]); ui.end_row();
-                                    ui.label("Keys (A=item,B=item)"); ui.text_edit_singleline(&mut b.keys); ui.end_row();
-                                });
-                                // small visual preview
-                                ui.horizontal(|ui| {
-                                    ui.label("Preview:");
-                                    egui::Grid::new(format!("kube_shape_preview_{}", i)).spacing([2.0,2.0]).show(ui, |ui| {
-                                        for r in 0..3 {
-                                            for c in 0..3 {
-                                                let ch = b.pattern[r].chars().nth(c).unwrap_or(' ');
-                                                let txt = if ch == ' ' { ".".to_string() } else { ch.to_string() };
-                                                ui.add_sized([24.0, 24.0], egui::Label::new(egui::RichText::new(txt).monospace()).sense(egui::Sense::hover()));
-                                            }
-                                            ui.end_row();
-                                        }
-                                    });
-                                });
-                            }
-                            KubeBlockKind::Shapeless => {
-                                ui.small("Comma-separated input item IDs.");
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                    ui.label("Inputs (comma separated)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                                });
-                            }
-                            KubeBlockKind::Smelting | KubeBlockKind::Blasting | KubeBlockKind::Smoking | KubeBlockKind::CampfireCooking | KubeBlockKind::Stonecutting => {
-                                ui.small("Cooking/processing recipe: one input -> one output.");
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Input"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                                    ui.label("Output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                });
-                            }
-                            KubeBlockKind::SmithingTransform => {
-                                ui.small("Smithing transform: template, base, addition -> result.");
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Template"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                                    ui.label("Base,Addition (comma separated)"); ui.text_edit_singleline(&mut b.input2); ui.end_row();
-                                    ui.label("Result"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                });
-                            }
-                            KubeBlockKind::RemoveOutput => {
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Output filter (modid:item)"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                });
-                            }
-                            KubeBlockKind::RemoveInput => {
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Input filter (modid:item)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                                });
-                            }
-                            KubeBlockKind::RemoveMod => {
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Mod id"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                                });
-                            }
-                            KubeBlockKind::ReplaceInput => {
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Old input (to replace)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                                    ui.label("New input"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                });
-                            }
-                            KubeBlockKind::ReplaceOutput => {
-                                egui::Grid::new(format!("kube_block_grid_{}", i)).num_columns(2).spacing([8.0,4.0]).show(ui, |ui| {
-                                    ui.label("Old output (to replace)"); ui.text_edit_singleline(&mut b.input); ui.end_row();
-                                    ui.label("New output"); ui.text_edit_singleline(&mut b.output); ui.end_row();
-                                });
-                            }
-                            KubeBlockKind::Custom => {
-                                ui.label("Custom JS (inserted inside ServerEvents.recipes callback):");
-                                ui.add(egui::TextEdit::multiline(&mut b.custom).font(egui::TextStyle::Monospace).desired_rows(5).desired_width(f32::INFINITY).code_editor());
-                            }
-                        }
-
-                        let issues = b.validate();
-                        if issues.is_empty() {
-                            ui.small(egui::RichText::new("Validation: OK").color(egui::Color32::from_rgb(120, 220, 140)));
-                        } else {
-                            for issue in issues {
-                                ui.small(egui::RichText::new(format!("Validation: {}", issue)).color(egui::Color32::from_rgb(255, 200, 120)));
-                            }
-                        }
-
-                        ui.collapsing("Generated JS", |ui| {
-                            ui.code(b.to_js());
+    fn ui_kubejs_code_editor(&mut self, ui: &mut egui::Ui, selected_name: &str, _diagnostics: &[KubeDiag]) {
+        if self.kube_show_shoots {
+            egui::Resize::default().id_salt("kube_shoots_resize").default_height(220.0).min_height(80.0).max_height(500.0).show(ui, |ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Shoots").strong());
+                        ui.label(egui::RichText::new("Type ^name then space/Enter, or click Insert").weak());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() { self.kube_show_shoots = false; }
                         });
                     });
-                    ui.add_space(4.0);
-                    i += 1;
-                }
-
-                // end drop zone
-                let (end_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
-                if let Some(pointer) = ui.ctx().pointer_hover_pos() {
-                    if end_rect.expand(4.0).contains(pointer) {
-                        if ui.ctx().memory(|m| m.data.get_temp::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"))).is_some() {
-                            ui.painter().rect_stroke(end_rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(120,220,140)), egui::StrokeKind::Inside);
-                            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_palette_drop_index"), self.kube_builder_blocks.len()));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Filter:");
+                        ui.add(egui::TextEdit::singleline(&mut self.kube_shoot_filter).desired_width(220.0));
+                    });
+                    let shoots: Vec<(&str, &str, &str)> = vec![
+                        ("^recipes", "ServerEvents recipes wrapper", "ServerEvents.recipes(event => {\n  \n})\n"),
+                        ("^shaped", "Shaped crafting recipe", "event.shaped('minecraft:output', [\n  ' A ',\n  ' B ',\n  ' A '\n], {\n  A: 'minecraft:stone',\n  B: 'minecraft:stick'\n})\n"),
+                        ("^shapeless", "Shapeless crafting recipe", "event.shapeless('minecraft:output', ['minecraft:stone', 'minecraft:stick'])\n"),
+                        ("^smelting", "Smelting recipe", "event.smelting('minecraft:output', 'minecraft:input')\n"),
+                        ("^blasting", "Blasting recipe", "event.blasting('minecraft:output', 'minecraft:input')\n"),
+                        ("^smoking", "Smoking recipe", "event.smoking('minecraft:output', 'minecraft:input')\n"),
+                        ("^campfire", "Campfire cooking recipe", "event.campfireCooking('minecraft:output', 'minecraft:input')\n"),
+                        ("^stonecutting", "Stonecutting recipe", "event.stonecutting('minecraft:output', 'minecraft:input')\n"),
+                        ("^smithing", "Smithing transform recipe", "event.smithing('minecraft:netherite_pickaxe', 'minecraft:netherite_upgrade_smithing_template', 'minecraft:diamond_pickaxe', 'minecraft:netherite_ingot')\n"),
+                        ("^remove", "Remove recipes by output", "event.remove({ output: 'modid:item' })\n"),
+                        ("^removeid", "Remove recipe by id", "event.remove({ id: 'modid:recipe_id' })\n"),
+                        ("^replaceinput", "Replace input ingredient", "event.replaceInput({ input: 'modid:old' }, 'modid:old', 'modid:new')\n"),
+                        ("^replaceoutput", "Replace output item", "event.replaceOutput({ output: 'modid:old' }, 'modid:old', 'modid:new')\n"),
+                        ("^tags", "Item tag event", "ServerEvents.tags('item', event => {\n  event.add('forge:ingots/example', 'modid:item')\n})\n"),
+                        ("^loot", "LootJS modifier", "LootJS.modifiers(event => {\n  event.addBlockLootModifier('minecraft:grass').addLoot('minecraft:wheat_seeds')\n})\n"),
+                        ("^custom", "Custom recipe JSON payload", "event.custom({\n  type: 'modid:recipe_type',\n  \n})\n"),
+                        ("^event.startup", "Startup registry event (item)", "StartupEvents.registry('item', event => {\n  // event.create('example_item').displayName('Example Item')\n})\n"),
+                        ("^event.startup.block", "Startup registry event (block)", "StartupEvents.registry('block', event => {\n  // event.create('example_block').displayName('Example Block')\n})\n"),
+                        ("^event.startup.fluid", "Startup registry event (fluid)", "StartupEvents.registry('fluid', event => {\n  // event.create('example_fluid').displayName('Example Fluid')\n})\n"),
+                        ("^event.client", "Client event", "ClientEvents.loggedIn(event => {\n  \n})\n"),
+                        ("^datapack", "Datapack recipe JSON (kubejs/data)", "{\n  \"type\": \"minecraft:crafting_shapeless\",\n  \"ingredients\": [\n    { \"item\": \"minecraft:stone\" }\n  ],\n  \"result\": { \"item\": \"minecraft:cobblestone\", \"count\": 1 }\n}\n"),
+                        ("^lootjson", "Datapack loot table JSON (kubejs/data)", "{\n  \"type\": \"minecraft:block\",\n  \"pools\": [\n    {\n      \"rolls\": 1,\n      \"entries\": [\n        { \"type\": \"minecraft:item\", \"name\": \"minecraft:stone\" }\n      ]\n    }\n  ]\n}\n"),
+                    ];
+                    let filter = self.kube_shoot_filter.to_lowercase();
+                    egui::Grid::new("shoots_grid").striped(true).min_col_width(80.0).show(ui, |ui| {
+                        ui.strong("Shoot"); ui.strong("What it does"); ui.strong("Action"); ui.end_row();
+                        for (cmd, desc, tpl) in &shoots {
+                            let hay = format!("{} {}", cmd, desc).to_lowercase();
+                            if !filter.is_empty() && !hay.contains(&filter) { continue; }
+                            ui.monospace(*cmd);
+                            ui.label(*desc);
+                            if ui.small_button("Insert").clicked() {
+                                self.insert_snippet(tpl);
+                                self.status = format!("Inserted {}", cmd);
+                            }
+                            ui.end_row();
                         }
-                        if ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_from"))).is_some() {
-                            ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_drag_to"), self.kube_builder_blocks.len().saturating_sub(1)));
+                    });
+                });
+            });
+            ui.add_space(4.0);
+        }
+
+        // Editor (fills remaining space)
+        let avail_h = ui.available_height().max(260.0);
+        let rows = ((avail_h - 52.0) / 18.0).floor().clamp(24.0, 600.0) as usize;
+        let mut editor = crate::code_editor::CodeEditor::default()
+            .id_source("kube_code_editor_main")
+            .with_rows(rows)
+            .with_fontsize(13.0)
+            .with_theme(crate::code_editor::ColorTheme::AYU_DARK)
+            .with_syntax(crate::code_editor::Syntax::javascript())
+            .with_numlines(true)
+            .vscroll(true);
+        editor = editor.desired_width(f32::INFINITY);
+
+        let output = editor.show(ui, &mut self.script_text);
+        let editor_rect = output.response.rect;
+        let cursor_idx = output.cursor_range.map(|c| c.primary.ccursor.index.min(self.script_text.chars().count()));
+
+        if output.response.changed() {
+            let now = std::time::Instant::now();
+            let should_push = match self.kube_last_edit_at {
+                Some(last) => now.duration_since(last) > std::time::Duration::from_secs(2),
+                None => true,
+            };
+            if should_push {
+                self.kube_push_undo("Edit script text");
+            }
+            self.kube_last_edit_at = Some(now);
+            self.script_dirty = true;
+
+            // Shoot expansion: type ^name then space/newline to expand.
+            if let Some(char_idx) = cursor_idx {
+                let idx = self.script_text.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(self.script_text.len());
+                if idx > 0 {
+                    let mut replacement: Option<(usize, usize, String, String)> = None;
+                    {
+                        let before = &self.script_text[..idx];
+                        if before.ends_with(' ') || before.ends_with('\n') {
+                            let trim_end = before.trim_end_matches(|c: char| c == ' ' || c == '\n' || c == '\r');
+                            let tok_start = trim_end.rfind(|c: char| c.is_whitespace()).map(|p| p + 1).unwrap_or(0);
+                            let tok = trim_end[tok_start..].to_string();
+                            if tok.starts_with('^') {
+                                if let Some(expansion) = shoot_expansion(&tok) {
+                                    replacement = Some((tok_start, trim_end.len(), tok, expansion.to_string()));
+                                }
+                            }
                         }
                     }
+                    if let Some((start_idx, end_idx, tok, expansion)) = replacement {
+                        self.kube_push_undo("Expand shoot");
+                        self.script_text.replace_range(start_idx..end_idx, &expansion);
+                        self.script_dirty = true;
+                        self.kube_sync_snapshot_baseline();
+                        self.status = format!("Expanded {}", tok);
+                    }
                 }
+            }
+        }
+
+        // Refresh ProbeJS IDs opportunistically (used by > lookup)
+        self.refresh_probejs_ids(false);
+
+        // Item lookup ("sprout"): type >partial_name to get suggestions
+        let mut item_lookup: Option<(usize, usize, String)> = None; // byte start/end + query
+        if let Some(char_idx) = cursor_idx {
+            let byte_idx = self.script_text.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(self.script_text.len());
+            let before = &self.script_text[..byte_idx];
+            // find token start (allow letters/digits/_:-./>)
+            let mut start_tok = byte_idx;
+            for (i, ch) in before.char_indices().rev() {
+                if ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == ':' || ch == '.' || ch == '/' || ch == '>' {
+                    start_tok = i;
+                } else {
+                    break;
+                }
+            }
+            let tok = &self.script_text[start_tok..byte_idx];
+            if tok.starts_with('>') {
+                let q = tok[1..].to_string();
+                item_lookup = Some((start_tok, byte_idx, q));
+            }
+        }
+
+        if let Some((start_idx, end_idx, query)) = item_lookup {
+            let q = query.to_lowercase();
+            let mut matches: Vec<(String, String)> = Vec::new(); // (id, label)
+            if q.is_empty() {
+                for s in ["minecraft:stone", "minecraft:iron_ingot", "minecraft:diamond", "minecraft:oak_log", "minecraft:cobblestone", "minecraft:stick"] {
+                    matches.push((s.to_string(), "common".to_string()));
+                }
+            }
+            for (id, name) in &self.mod_index.item_names {
+                let idl = id.to_lowercase();
+                let nl = name.to_lowercase();
+                if q.is_empty() || idl.contains(&q) || nl.contains(&q) {
+                    let label = if name.is_empty() { id.clone() } else { name.clone() };
+                    matches.push((id.clone(), label));
+                }
+            }
+            for ids in self.mod_index.items_by_mod.values() {
+                for id in ids {
+                    let idl = id.to_lowercase();
+                    if q.is_empty() || idl.contains(&q) {
+                        matches.push((id.clone(), String::new()));
+                    }
+                }
+            }
+            for id in &self.probejs_ids {
+                let idl = id.to_lowercase();
+                if q.is_empty() || idl.contains(&q) {
+                    matches.push((id.clone(), "ProbeJS".to_string()));
+                }
+            }
+            let mut seen_ids = std::collections::BTreeSet::new();
+            matches.retain(|(id, _)| seen_ids.insert(id.clone()));
+            matches.sort_by(|a, b| {
+                let a_id = a.0.to_lowercase();
+                let b_id = b.0.to_lowercase();
+                let ap = a_id.starts_with(&q) || a_id.split(':').nth(1).unwrap_or("").starts_with(&q);
+                let bp = b_id.starts_with(&q) || b_id.split(':').nth(1).unwrap_or("").starts_with(&q);
+                bp.cmp(&ap).then_with(|| a_id.cmp(&b_id))
+            });
+            matches.truncate(14);
+
+            let mut picked: Option<String> = None;
+            egui::Area::new(egui::Id::new("kube_item_lookup"))
+                .order(egui::Order::Foreground)
+                .interactable(true)
+                .fixed_pos(egui::pos2(editor_rect.min.x + 60.0, (editor_rect.min.y + 32.0).min(editor_rect.max.y - 40.0)))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.label(egui::RichText::new(format!("Item lookup  >{}  (click to insert)", query)).small().color(egui::Color32::from_rgb(171, 178, 191)));
+                        ui.separator();
+                        if matches.is_empty() {
+                            ui.small(egui::RichText::new("No matches. Load/scan mods on Dashboard or use a ProbeJS dump (kubejs/probe/generated/globals.d.ts).").color(egui::Color32::from_rgb(200, 160, 120)));
+                        } else {
+                            egui::ScrollArea::vertical().id_salt("kube_item_lookup_scroll").max_height(240.0).show(ui, |ui| {
+                                for (id, name) in &matches {
+                                    let label = if name.is_empty() || name == "common" {
+                                        id.clone()
+                                    } else {
+                                        format!("{}  —  {}", id, name)
+                                    };
+                                    if ui.add(egui::Button::new(egui::RichText::new(label).monospace()).frame(false)).clicked() {
+                                        picked = Some(id.clone());
+                                    }
+                                }
+                            });
+                        }
+                        ui.separator();
+                        ui.small(egui::RichText::new("Tip: type > then item name/id, e.g. >iron_ingot (uses mod index + ProbeJS dump)").weak());
+                    });
+                });
+            if let Some(item_id) = picked {
+                self.kube_push_undo("Insert item id");
+                let replacement = format!("'{}'", item_id);
+                if end_idx <= self.script_text.len() && start_idx <= end_idx {
+                    self.script_text.replace_range(start_idx..end_idx, &replacement);
+                    self.script_dirty = true;
+                    self.kube_sync_snapshot_baseline();
+                    self.status = format!("Inserted item {}", item_id);
+                }
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let line_count = self.script_text.lines().count().max(1);
+            let char_count = self.script_text.chars().count();
+            ui.small(egui::RichText::new(format!("Lines: {}", line_count)).color(egui::Color32::from_rgb(171, 178, 191)));
+            ui.separator();
+            ui.small(egui::RichText::new(format!("Chars: {}", char_count)).color(egui::Color32::from_rgb(171, 178, 191)));
+            ui.separator();
+            ui.small(egui::RichText::new("UTF-8").color(egui::Color32::from_rgb(171, 178, 191)));
+            ui.separator();
+            ui.small(egui::RichText::new("JavaScript / KubeJS").color(egui::Color32::from_rgb(171, 178, 191)));
+            ui.separator();
+            ui.small(egui::RichText::new("Shoots: ^recipe  Item lookup: >name").color(egui::Color32::from_rgb(120, 170, 200)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.small(egui::RichText::new("PackBench IDE").color(egui::Color32::from_rgb(120, 130, 150)));
             });
         });
-
-        // handle palette drop on release
-        let pointer_released = ui.input(|inp| inp.pointer.any_released());
-        if pointer_released {
-            if let Some(kind) = ui.ctx().memory(|m| m.data.get_temp::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"))) {
-                let idx = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_palette_drop_index"))).unwrap_or(self.kube_builder_blocks.len());
-                let idx = idx.min(self.kube_builder_blocks.len());
-                self.kube_push_undo(format!("Drop {} block", kind.label()));
-                self.kube_builder_blocks.insert(idx, KubeBlock::new(kind.clone()));
-                self.kube_selected_block = Some(idx);
-                self.kube_log(format!("Dropped recipe block: {}", kind.label()));
-                self.status = "Added recipe block from palette.".into();
-            }
-            if let Some(from) = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_from"))) {
-                if let Some(to) = ui.ctx().memory(|m| m.data.get_temp::<usize>(egui::Id::new("kube_drag_to"))) {
-                    if from != to && from < self.kube_builder_blocks.len() {
-                        self.kube_push_undo("Reorder recipe block");
-                        let block = self.kube_builder_blocks.remove(from);
-                        let mut insert_at = to.min(self.kube_builder_blocks.len());
-                        if from < insert_at && insert_at > 0 { insert_at -= 1; }
-                        let insert_at = insert_at.min(self.kube_builder_blocks.len());
-                        self.kube_builder_blocks.insert(insert_at, block);
-                        self.kube_selected_block = Some(insert_at);
-                        self.kube_log("Reordered recipe block by drag");
-                    }
-                }
-            }
-            ui.ctx().memory_mut(|m| {
-                m.data.remove::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind"));
-                m.data.remove::<usize>(egui::Id::new("kube_palette_drop_index"));
-                m.data.remove::<usize>(egui::Id::new("kube_drag_from"));
-                m.data.remove::<usize>(egui::Id::new("kube_drag_to"));
-            });
-        } else {
-            // keep drag kind alive while dragging
-            if let Some(kind) = palette_drag_kind {
-                ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("kube_palette_drop_kind"), kind));
-            } else if !ui.input(|inp| inp.pointer.any_down()) {
-                ui.ctx().memory_mut(|m| m.data.remove::<KubeBlockKind>(egui::Id::new("kube_palette_drop_kind")));
-            }
-        }
-
-        if let Some(idx) = move_up {
-            if idx > 0 && idx < self.kube_builder_blocks.len() {
-                self.kube_push_undo("Move recipe block up");
-                self.kube_builder_blocks.swap(idx, idx-1);
-                self.kube_selected_block = Some(idx-1);
-                self.kube_log("Moved recipe block up");
-            }
-        }
-        if let Some(idx) = move_down {
-            if idx + 1 < self.kube_builder_blocks.len() {
-                self.kube_push_undo("Move recipe block down");
-                self.kube_builder_blocks.swap(idx, idx+1);
-                self.kube_selected_block = Some(idx+1);
-                self.kube_log("Moved recipe block down");
-            }
-        }
-        if let Some(idx) = duplicate_idx {
-            if idx < self.kube_builder_blocks.len() {
-                self.kube_push_undo("Duplicate recipe block");
-                let mut c = self.kube_builder_blocks[idx].clone();
-                if c.output.is_empty() { c.output = "copy".into(); }
-                self.kube_builder_blocks.insert(idx+1, c);
-                self.kube_selected_block = Some(idx+1);
-                self.kube_log("Duplicated recipe block");
-            }
-        }
-        if let Some(idx) = delete_idx {
-            if idx < self.kube_builder_blocks.len() {
-                self.kube_push_undo("Delete recipe block");
-                self.kube_builder_blocks.remove(idx);
-                self.kube_selected_block = None;
-                self.kube_log("Deleted recipe block");
-            }
-        }
-    }
-
-    fn kube_log(&mut self, message: impl Into<String>) {
-        self.kube_action_log.push(ActionLogEntry { ts: std::time::SystemTime::now(), message: message.into() });
-        self.kube_prune_logs();
-    }
-
-    fn kube_prune_logs(&mut self) {
-        let keep = std::time::Duration::from_secs(self.kube_log_retention_minutes.saturating_mul(60));
-        let now = std::time::SystemTime::now();
-        self.kube_action_log.retain(|e| now.duration_since(e.ts).unwrap_or_default() <= keep);
-        if self.kube_action_log.len() > 2000 {
-            let drop = self.kube_action_log.len() - 2000;
-            self.kube_action_log.drain(0..drop);
-        }
-    }
-
-    fn kube_snapshot(&self, label: impl Into<String>) -> KubeSnapshot {
-        KubeSnapshot {
-            script_text: self.script_text.clone(),
-            script_dirty: self.script_dirty,
-            blocks: self.kube_builder_blocks.clone(),
-            selected_block: self.kube_selected_block,
-            label: label.into(),
-            ts: std::time::SystemTime::now(),
-        }
-    }
-
-    fn kube_sync_snapshot_baseline(&mut self) {
-        self.kube_last_snapshot_text = self.script_text.clone();
-        self.kube_last_snapshot_blocks = format!("{:?}", self.kube_builder_blocks);
-    }
-
-    fn kube_push_undo(&mut self, label: impl Into<String>) {
-        let snap = self.kube_snapshot(label);
-        self.kube_undo.push(snap);
-        if self.kube_history_limit > 0 && self.kube_undo.len() > self.kube_history_limit {
-            let drop = self.kube_undo.len() - self.kube_history_limit;
-            self.kube_undo.drain(0..drop);
-        }
-        self.kube_redo.clear();
-        self.kube_sync_snapshot_baseline();
-    }
-
-    fn kube_begin_edit(&mut self, label: impl Into<String>) {
-        let now = std::time::Instant::now();
-        let should_push = match self.kube_last_edit_at {
-            Some(last) => now.duration_since(last) > std::time::Duration::from_secs(2),
-            None => true,
-        };
-        if should_push {
-            self.kube_push_undo(label);
-        } else {
-            // keep baseline fresh so manual checks don't misfire
-        }
-        self.kube_last_edit_at = Some(now);
-    }
-
-    fn kube_apply_snapshot(&mut self, snap: KubeSnapshot) {
-        self.script_text = snap.script_text;
-        self.script_dirty = snap.script_dirty;
-        self.kube_builder_blocks = snap.blocks;
-        self.kube_selected_block = snap.selected_block;
-        self.kube_sync_snapshot_baseline();
-        self.kube_last_edit_at = None;
-    }
-
-    fn kube_undo_action(&mut self) {
-        if let Some(snap) = self.kube_undo.pop() {
-            let redo = self.kube_snapshot(format!("Redo: {}", snap.label));
-            self.kube_redo.push(redo);
-            let label = snap.label.clone();
-            self.kube_apply_snapshot(snap);
-            self.status = format!("Undid: {}", label);
-            self.kube_log(format!("Undo: {}", label));
-        } else {
-            self.status = "Nothing to undo.".into();
-        }
-    }
-
-    fn kube_redo_action(&mut self) {
-        if let Some(snap) = self.kube_redo.pop() {
-            let undo = self.kube_snapshot(format!("Undo: {}", snap.label));
-            self.kube_undo.push(undo);
-            let label = snap.label.clone();
-            self.kube_apply_snapshot(snap);
-            self.status = format!("Redid: {}", label);
-            self.kube_log(format!("Redo: {}", label));
-        } else {
-            self.status = "Nothing to redo.".into();
-        }
-    }
-
-    fn kube_history_limit_clamp(&mut self) {
-        if self.kube_history_limit < 10 { self.kube_history_limit = 10; }
-        if self.kube_history_limit > 1000 { self.kube_history_limit = 1000; }
-        if self.kube_undo.len() > self.kube_history_limit {
-            let drop = self.kube_undo.len() - self.kube_history_limit;
-            self.kube_undo.drain(0..drop);
-        }
     }
 
     fn insert_snippet(&mut self, snippet: &str) {
@@ -2663,7 +2367,6 @@ impl PackBenchApp {
         self.kube_sync_snapshot_baseline();
     }
     fn kube_history_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("History / undo").strong());
@@ -2682,9 +2385,9 @@ impl PackBenchApp {
             if ui.button("Prune logs now").clicked() { self.kube_prune_logs(); }
             if ui.button("Clear logs").clicked() { self.kube_action_log.clear(); }
         });
-        ui.small("Undo/redo covers script text + recipe builder blocks. Log retention only affects the visible action log.");
+        ui.small("Undo/redo covers script text. Log retention only affects the visible action log.");
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("kube_action_log").max_height(140.0).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("kube_action_log").max_height(110.0).stick_to_bottom(true).show(ui, |ui| {
                 if self.kube_action_log.is_empty() {
                     ui.small("No actions yet.");
                 } else {
@@ -4473,36 +4176,61 @@ impl PackBenchApp {
 
 const SERVER_TEMPLATE: &str = r#"// __NAME__ - server script
 ServerEvents.recipes((event) => {
-  // Add recipes here
-
-  // Example:
-  // event.shaped('minecraft:diamond', [
-  //   'AAA',
-  //   'A A',
-  //   'AAA'
-  // ], { A: 'minecraft:dirt' });
+  
 });
 "#;
 
 const STARTUP_TEMPLATE: &str = r#"// __NAME__ - startup script
-StartupEvents.registry('item', (event) => {
-  // Register custom items here
-  // event.create('my_custom_item').displayName('My Custom Item');
-});
+// Common startup events:
+// StartupEvents.registry('item', event => { })
+// StartupEvents.registry('block', event => { })
+// StartupEvents.registry('fluid', event => { })
+"#;
 
+const STARTUP_ITEM_TEMPLATE: &str = r#"// __NAME__ - startup item registry
+StartupEvents.registry('item', (event) => {
+  // event.create('example_item').displayName('Example Item')
+});
+"#;
+
+const STARTUP_BLOCK_TEMPLATE: &str = r#"// __NAME__ - startup block registry
 StartupEvents.registry('block', (event) => {
-  // Register custom blocks here
+  // event.create('example_block').displayName('Example Block')
+});
+"#;
+
+const STARTUP_FLUID_TEMPLATE: &str = r#"// __NAME__ - startup fluid registry
+StartupEvents.registry('fluid', (event) => {
+  // event.create('example_fluid').displayName('Example Fluid')
 });
 "#;
 
 const CLIENT_TEMPLATE: &str = r#"// __NAME__ - client script
-JEIEvents.hideItems((event) => {
-  // event.hide('modid:item_id');
+ClientEvents.loggedIn((event) => {
+  // client-side code here
 });
+"#;
 
-ItemEvents.tooltip((event) => {
-  // event.add('modid:item_id', Text.gray('Tooltip text'));
-});
+const DATA_TEMPLATE: &str = r#"{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    { "item": "minecraft:stone" }
+  ],
+  "result": { "item": "minecraft:cobblestone", "count": 1 }
+}
+"#;
+
+const DATA_LOOT_TEMPLATE: &str = r#"{
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "rolls": 1,
+      "entries": [
+        { "type": "minecraft:item", "name": "minecraft:stone" }
+      ]
+    }
+  ]
+}
 "#;
 
 const SNIPPET_RECIPE_EVENT: &str = r#"
