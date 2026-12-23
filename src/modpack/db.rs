@@ -1,9 +1,12 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::jar::JarModInfo;
+
+pub const SCAN_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct CachedJarScan {
@@ -70,7 +73,8 @@ impl ModCacheDb {
                 mod_id TEXT,
                 name TEXT,
                 version TEXT,
-                scanned_at INTEGER NOT NULL
+                scanned_at INTEGER NOT NULL,
+                scan_version INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS jar_items (
                 fingerprint TEXT NOT NULL,
@@ -94,9 +98,13 @@ impl ModCacheDb {
             CREATE INDEX IF NOT EXISTS idx_jar_items_mod ON jar_items(mod_id);
             "#,
         )?;
+        // Backward-compat migration for existing DBs.
+        let _ = self.conn.execute("ALTER TABLE jar_scans ADD COLUMN scan_version INTEGER NOT NULL DEFAULT 0", []);
         Ok(())
     }
 
+    /// Fast local invalidation fingerprint (size+mtime+name hash). Kept for
+    /// backward compatibility and for callers that do not need content hashing.
     pub fn fingerprint_for_path(path: &Path) -> Result<String> {
         let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
         let mtime = meta
@@ -106,19 +114,32 @@ impl ModCacheDb {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let size = meta.len() as i64;
-        // Stable-enough fingerprint for local cache invalidation.
         Ok(format!("sz{}-mt{}-{}", size, mtime, file_name_hash(path)))
+    }
+
+    /// Stable content fingerprint (streamed SHA-256). Preferred for cache keys.
+    /// Falls back to `fingerprint_for_path` only if the file cannot be read.
+    pub fn content_fingerprint_for_path(path: &Path) -> Result<String> {
+        match content_hash_for_path(path) {
+            Ok(h) => Ok(format!("sha256-{}", h)),
+            Err(_) => Self::fingerprint_for_path(path),
+        }
     }
 
     pub fn get_cached_scan(&self, fingerprint: &str) -> Result<Option<CachedJarScan>> {
         let mut stmt = self.conn.prepare(
-            "SELECT mod_id, name, version FROM jar_scans WHERE fingerprint = ?1",
+            "SELECT mod_id, name, version, COALESCE(scan_version,0) FROM jar_scans WHERE fingerprint = ?1",
         )?;
         let mut rows = stmt.query(params![fingerprint])?;
         let Some(row) = rows.next()? else { return Ok(None); };
         let mod_id: String = row.get::<_, Option<String>>(0)?.unwrap_or_default();
         let name: Option<String> = row.get(1)?;
         let version: Option<String> = row.get(2)?;
+        let scan_version: i64 = row.get(3).unwrap_or(0);
+        if scan_version != SCAN_VERSION {
+            // Stale scan format/content model; force rescan by treating as miss.
+            return Ok(None);
+        }
 
         let mut scan = CachedJarScan { mod_id: mod_id.clone(), name, version, ..Default::default() };
 
@@ -140,7 +161,17 @@ impl ModCacheDb {
         Ok(Some(scan))
     }
 
-    pub fn store_scan(&self, fingerprint: &str, jar_path: &Path, meta: &JarModInfo, scan: &CachedJarScan) -> Result<()> {
+    pub fn store_scan(&self, fingerprint: &str, jar_path: &Path, meta: &JarModInfo, scan: &CachedJarScan) -> Result<bool> {
+        // Only store scans that actually contain useful extracted data.
+        let has_items = !scan.item_ids.is_empty();
+        let has_assets = scan.item_assets.values().any(|v| !v.is_empty());
+        let has_names = !scan.item_names.is_empty();
+        if !has_items && !has_assets && !has_names {
+            // If an empty row exists from an older version, remove it.
+            let _ = self.delete_scan(fingerprint);
+            return Ok(false);
+        }
+
         let file_meta = std::fs::metadata(jar_path).ok();
         let mtime = file_meta
             .as_ref()
@@ -161,7 +192,7 @@ impl ModCacheDb {
         tx.execute("DELETE FROM jar_assets WHERE fingerprint=?1", params![fingerprint])?;
 
         tx.execute(
-            "INSERT INTO jar_scans (fingerprint, jar_path, file_size, mtime, mod_id, name, version, scanned_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO jar_scans (fingerprint, jar_path, file_size, mtime, mod_id, name, version, scanned_at, scan_version) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 fingerprint,
                 jar_path.display().to_string(),
@@ -170,7 +201,8 @@ impl ModCacheDb {
                 scan.mod_id,
                 scan.name.clone().or(meta.name.clone()),
                 scan.version.clone().or(meta.version.clone()),
-                now
+                now,
+                SCAN_VERSION
             ],
         )?;
 
@@ -196,7 +228,7 @@ impl ModCacheDb {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn stats(&self) -> Result<DbStats> {
@@ -263,6 +295,27 @@ fn file_name_hash(path: &Path) -> String {
     hasher.update(path.to_string_lossy().as_bytes());
     let out = hasher.finalize();
     hex::encode(&out[..8])
+}
+
+fn content_hash_for_path(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+    }
+    let out = hasher.finalize();
+    Ok(hex::encode(out))
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
 }
 
 pub fn default_data_dir() -> Option<PathBuf> {

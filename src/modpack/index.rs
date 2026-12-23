@@ -25,6 +25,7 @@ pub struct ModRecord {
     pub mod_id: String,          // best key (jar modid or slug or normalized name)
     pub name: String,
     pub version: Option<String>,
+    pub versions: Vec<String>,
     pub author: Option<String>,
     pub url: Option<String>,
     pub jar_path: Option<PathBuf>,
@@ -76,6 +77,7 @@ impl ModIndex {
                 mod_id: mod_id.clone(),
                 name: j.name.clone().unwrap_or_else(|| mod_id.clone()),
                 version: j.version.clone(),
+                versions: j.version.clone().into_iter().collect(),
                 author: None,
                 url: None,
                 jar_path: Some(j.jar_path.clone()),
@@ -97,6 +99,7 @@ impl ModIndex {
                 mod_id: key.clone(),
                 name: m.name.clone(),
                 version: None,
+                versions: Vec::new(),
                 author: m.author.clone(),
                 url: m.url.clone(),
                 jar_path: None,
@@ -153,6 +156,12 @@ impl ModIndex {
             if existing.url.is_none() { existing.url = rec.url.clone(); }
             if existing.jar_path.is_none() { existing.jar_path = rec.jar_path.clone(); }
             if existing.icon_path.is_none() { existing.icon_path = rec.icon_path.clone(); }
+            for v in &rec.versions {
+                if !existing.versions.iter().any(|x| x.eq_ignore_ascii_case(v)) { existing.versions.push(v.clone()); }
+            }
+            if let Some(v) = &rec.version {
+                if !existing.versions.iter().any(|x| x.eq_ignore_ascii_case(v)) { existing.versions.push(v.clone()); }
+            }
             existing.source = match (&existing.source, &rec.source) {
                 (ModSource::Jar, ModSource::Modlist) | (ModSource::Modlist, ModSource::Jar) => ModSource::Both,
                 (ModSource::Unknown, s) => s.clone(),
@@ -160,6 +169,10 @@ impl ModIndex {
                 (s, _) => s.clone(),
             };
         } else {
+            let mut rec = rec;
+            if rec.versions.is_empty() {
+                if let Some(v) = &rec.version { rec.versions.push(v.clone()); }
+            }
             let i = self.mods.len();
             self.by_mod_id.insert(key, i);
             self.mods.push(rec);
@@ -235,7 +248,6 @@ impl ModIndex {
                         if let Some(obj) = v.as_object() {
                             for (k, val) in obj {
                                 if let Some(name) = val.as_str() {
-                                    // keys like item.kubejs.foo, block.kubejs.foo, block.mod.id
                                     if let Some(item_id) = lang_key_to_id(k) {
                                         self.item_names.insert(item_id.clone(), name.to_string());
                                         let ns = item_id.split(':').next().unwrap_or("").to_string();
@@ -251,18 +263,17 @@ impl ModIndex {
                 }
             }
 
-            // textures/assets: kubejs/assets/<ns>/textures/item|block/*.png
+            // textures/assets: kubejs/assets/<ns>/textures/(item|block|items|blocks)/**.png
             if ext == "png" && rel.starts_with("assets/") {
                 let parts: Vec<&str> = rel.split('/').collect();
-                if parts.len() >= 4 {
+                if parts.len() >= 5 && parts[2] == "textures" {
                     let ns = parts[1].to_string();
                     self.namespaces_seen.insert(ns.clone());
-                    // try to infer item id from texture path
-                    // assets/<ns>/textures/item/<name>.png or textures/block/<name>.png
-                    if parts.len() >= 5 && parts[2] == "textures" && (parts[3] == "item" || parts[3] == "block") {
-                        let name = parts.last().unwrap_or(&"").trim_end_matches(".png");
-                        if !name.is_empty() {
-                            let item_id = format!("{}:{}", ns, name);
+                    let kind = parts[3];
+                    if matches!(kind, "item" | "block" | "items" | "blocks") {
+                        let rel_name = parts[4..].join("/").trim_end_matches(".png").to_string();
+                        if !rel_name.is_empty() {
+                            let item_id = format!("{}:{}", ns, rel_name);
                             self.items_by_mod.entry(ns).or_default().insert(item_id.clone());
                             self.item_assets.entry(item_id).or_default().push(p.to_path_buf());
                         }
@@ -270,14 +281,14 @@ impl ModIndex {
                 }
             }
 
-            // model jsons: assets/<ns>/models/item/<name>.json
-            if ext == "json" && rel.contains("/models/item/") {
+            // model jsons: assets/<ns>/models/(item|block)/**.json (nested-aware)
+            if ext == "json" && rel.starts_with("assets/") && rel.contains("/models/") {
                 let parts: Vec<&str> = rel.split('/').collect();
-                if parts.len() >= 5 {
+                if parts.len() >= 5 && parts[2] == "models" && (parts[3] == "item" || parts[3] == "block") {
                     let ns = parts[1].to_string();
-                    let name = parts.last().unwrap_or(&"").trim_end_matches(".json");
-                    if !name.is_empty() {
-                        let item_id = format!("{}:{}", ns, name);
+                    let rel_name = parts[4..].join("/").trim_end_matches(".json").to_string();
+                    if !rel_name.is_empty() {
+                        let item_id = format!("{}:{}", ns, rel_name);
                         self.namespaces_seen.insert(ns.clone());
                         self.items_by_mod.entry(ns).or_default().insert(item_id);
                     }
@@ -370,17 +381,22 @@ pub fn classify_asset_kind(id: &str) -> &'static str {
 
 
 fn lang_key_to_id(key: &str) -> Option<String> {
-    // common forms: item.kubejs.my_item, block.kubejs.my_block, item.modid.name
+    // Accept item.<ns>.<id>, block.<ns>.<id>, and <ns>.item.<id>/<ns>.block.<id> (Rechiseled).
+    // Ignore obvious tooltip/reference/poem subkeys.
+    let lower = key.to_lowercase();
+    let noise = [".tooltip", ".desc", ".description", ".lore", ".poem", ".subtitle", ".hint", ".guide", ".patchouli", ".jei", ".rei", ".emi", ".info", ".note", ".reference"];
+    if noise.iter().any(|m| lower.contains(m)) { return None; }
+    if ["_tooltip","_desc","_description","_lore","_poem"].iter().any(|m| lower.ends_with(m)) { return None; }
+
     let parts: Vec<&str> = key.split('.').collect();
-    if parts.len() >= 3 {
-        let kind = parts[0];
-        if kind == "item" || kind == "block" {
-            let ns = parts[1];
-            let name = parts[2..].join("_");
-            if !ns.is_empty() && !name.is_empty() {
-                return Some(format!("{}:{}", ns, name));
-            }
-        }
-    }
-    None
+    if parts.len() < 3 { return None; }
+    let (ns, name_parts) = match parts[0] {
+        "item" | "block" => (parts[1], &parts[2..]),
+        _ if parts.len() >= 3 && (parts[1] == "item" || parts[1] == "block") => (parts[0], &parts[2..]),
+        _ => return None,
+    };
+    if ns.is_empty() || name_parts.is_empty() { return None; }
+    let name = name_parts.join("_");
+    if name.is_empty() { return None; }
+    Some(format!("{}:{}", ns, name))
 }

@@ -292,13 +292,29 @@ pub struct AppState {
     /// Persisted UI panel/resize sizes (keyed by UI element id).
     #[serde(default)]
     pub ui_panel_sizes: std::collections::BTreeMap<String, f32>,
+    #[serde(default = "default_true")]
+    pub remember_last_tab: bool,
+    #[serde(default = "default_dashboard_tab")]
+    pub last_tab: String,
+    /// KubeJS file tree expand/collapse state: None=default behavior, Some(true)=all expanded, Some(false)=all collapsed
+    #[serde(default)]
+    pub kube_tree_expanded: Option<bool>,
 }
 
 fn default_true() -> bool { true }
+fn default_dashboard_tab() -> String { "dashboard".to_string() }
 
 impl Default for AppState {
     fn default() -> Self {
-        Self { last_modpack_path: String::new(), resume_last_project: true, mod_db_path: String::new(), ui_panel_sizes: std::collections::BTreeMap::new() }
+        Self {
+            last_modpack_path: String::new(),
+            resume_last_project: true,
+            mod_db_path: String::new(),
+            ui_panel_sizes: std::collections::BTreeMap::new(),
+            remember_last_tab: true,
+            last_tab: "dashboard".to_string(),
+            kube_tree_expanded: Some(false),
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 # PackBench
 
-Desktop workbench for Minecraft modpack editing, focused on KubeJS scripts and FTBQuests data.
+Desktop workbench for Minecraft modpack creation and editing — one place for scripts, quests, mods, assets, and pack tools.
 
 ## What it does
 

@@ -101,6 +101,9 @@ pub struct CodeEditor {
     vscroll: bool,
     stick_to_bottom: bool,
     desired_width: f32,
+    desired_height: f32,
+    zebra_stripes: bool,
+    error_lines: std::collections::BTreeSet<usize>,
 }
 
 impl Hash for CodeEditor {
@@ -126,6 +129,9 @@ impl Default for CodeEditor {
             vscroll: true,
             stick_to_bottom: false,
             desired_width: f32::INFINITY,
+            desired_height: 0.0,
+            zebra_stripes: false,
+            error_lines: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -194,6 +200,20 @@ impl CodeEditor {
         }
     }
 
+    pub fn zebra_stripes(self, enabled: bool) -> Self {
+        CodeEditor {
+            zebra_stripes: enabled,
+            ..self
+        }
+    }
+
+    pub fn error_lines(self, lines: impl IntoIterator<Item = usize>) -> Self {
+        CodeEditor {
+            error_lines: lines.into_iter().collect(),
+            ..self
+        }
+    }
+
     /// Use custom syntax for highlighting
     ///
     /// **Default: Rust**
@@ -223,6 +243,16 @@ impl CodeEditor {
     pub fn desired_width(self, width: f32) -> Self {
         CodeEditor {
             desired_width: width,
+            ..self
+        }
+    }
+
+    /// Sets the desired height of the code editor (min height)
+    ///
+    /// **Default: 0.0 (no minimum)**
+    pub fn desired_height(self, height: f32) -> Self {
+        CodeEditor {
+            desired_height: height,
             ..self
         }
     }
@@ -293,16 +323,18 @@ impl CodeEditor {
             ui.fonts(|f| f.layout_job(layout_job))
         };
 
-        ui.add(
-            egui::TextEdit::multiline(&mut counter)
-                .id_source(format!("{}_numlines", self.id))
-                .font(egui::TextStyle::Monospace)
-                .interactive(false)
-                .frame(false)
-                .desired_rows(self.rows)
-                .desired_width(width)
-                .layouter(&mut layouter),
-        );
+        let mut line_edit = egui::TextEdit::multiline(&mut counter)
+            .id_source(format!("{}_numlines", self.id))
+            .font(egui::TextStyle::Monospace)
+            .interactive(false)
+            .frame(false)
+            .desired_rows(self.rows.max(total as usize))
+            .desired_width(width)
+            .layouter(&mut layouter);
+        if self.desired_height > 0.0 {
+            line_edit = line_edit.min_size(egui::vec2(width, self.desired_height));
+        }
+        ui.add(line_edit);
     }
 
         /// Show Code Editor
@@ -311,33 +343,130 @@ impl CodeEditor {
         let mut code_editor = |ui: &mut egui::Ui| {
             ui.horizontal_top(|h| {
                 self.theme.modify_style(h, self.fontsize);
-                if self.numlines {
-                    self.numlines_show(h, text.as_str());
-                }
-                egui::ScrollArea::horizontal()
-                    .id_salt(format!("{}_inner_scroll", self.id))
+
+                // Shared vertical scroll for gutter + code so they stay aligned.
+                egui::ScrollArea::vertical()
+                    .id_salt(format!("{}_inner_scroll_v", self.id))
+                    .auto_shrink([false, false])
+                    .max_height(if self.desired_height > 0.0 { self.desired_height } else { f32::INFINITY })
                     .show(h, |ui| {
-                        let mut layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
-                            let layout_job = highlight(ui.ctx(), self, string);
-                            ui.fonts(|f| f.layout_job(layout_job))
-                        };
-                        let output = egui::TextEdit::multiline(text)
-                            .id_source(&self.id)
-                            .lock_focus(true)
-                            .desired_rows(self.rows)
-                            .frame(true)
-                            .desired_width(self.desired_width)
-                            .layouter(&mut layouter)
-                            .show(ui);
-                        text_edit_output = Some(output);
+                        ui.horizontal_top(|ui| {
+                            let total_lines = if text.as_str().ends_with('\n') || text.as_str().is_empty() {
+                                text.as_str().lines().count() + 1
+                            } else {
+                                text.as_str().lines().count()
+                            }
+                            .max(1);
+
+                            if self.numlines {
+                                let max_indent = (total_lines as isize + self.numlines_shift)
+                                    .abs()
+                                    .to_string()
+                                    .len()
+                                    .max(total_lines.to_string().len())
+                                    .max(!self.numlines_only_natural as usize * self.numlines_shift.to_string().len());
+                                let mut counter = (1..=total_lines as isize)
+                                    .map(|i| {
+                                        let num = i + self.numlines_shift;
+                                        if num <= 0 && self.numlines_only_natural {
+                                            String::new()
+                                        } else {
+                                            let label = num.to_string();
+                                            // Center within gutter width
+                                            let width_chars = max_indent.max(2);
+                                            let pad_total = width_chars.saturating_sub(label.len());
+                                            let pad_left = (pad_total + 1) / 2;
+                                            let pad_right = pad_total.saturating_sub(pad_left);
+                                            format!("{}{}{}", " ".repeat(pad_left), label, " ".repeat(pad_right))
+                                        }
+                                    })
+                                    .collect::<Vec<String>>()
+                                    .join("\n");
+
+                                let mut line_layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
+                                    let layout_job = egui::text::LayoutJob::single_section(
+                                        string.to_string(),
+                                        egui::TextFormat::simple(
+                                            egui::FontId::monospace(self.fontsize),
+                                            self.theme.type_color(TokenType::Comment(true)),
+                                        ),
+                                    );
+                                    ui.fonts(|f| f.layout_job(layout_job))
+                                };
+
+                                #[allow(clippy::cast_precision_loss)]
+                                let line_width = (max_indent as f32 * self.fontsize * 0.62 + 12.0).max(28.0);
+                                let mut line_edit = egui::TextEdit::multiline(&mut counter)
+                                    .id_source(format!("{}_numlines", self.id))
+                                    .font(egui::TextStyle::Monospace)
+                                    .interactive(false)
+                                    .frame(false)
+                                    .desired_rows(total_lines.max(self.rows))
+                                    .desired_width(line_width)
+                                    .layouter(&mut line_layouter);
+                                if self.desired_height > 0.0 {
+                                    line_edit = line_edit.min_size(egui::vec2(line_width, self.desired_height));
+                                }
+                                ui.add(line_edit);
+                            }
+
+                            // Horizontal scroll only for code (vertical is shared above).
+                            egui::ScrollArea::horizontal()
+                                .id_salt(format!("{}_inner_scroll_h", self.id))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let mut layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
+                                        let layout_job = highlight(ui.ctx(), self, string);
+                                        ui.fonts(|f| f.layout_job(layout_job))
+                                    };
+                                    let mut editor = egui::TextEdit::multiline(text)
+                                        .id_source(&self.id)
+                                        .lock_focus(true)
+                                        .desired_rows(self.rows.max(total_lines))
+                                        .frame(true)
+                                        .desired_width(self.desired_width)
+                                        .layouter(&mut layouter);
+                                    if self.desired_height > 0.0 {
+                                        editor = editor.min_size(egui::vec2(0.0, self.desired_height));
+                                    }
+                                    let output = editor.show(ui);
+                                    let galley_pos = output.galley_pos;
+                                    let galley = &output.galley;
+                                    if self.zebra_stripes || !self.error_lines.is_empty() {
+                                        let painter = ui.painter();
+                                        let stripe_color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 4);
+                                        let err_color = egui::Color32::from_rgba_unmultiplied(255, 80, 80, 28);
+                                        let mut line_no = 0usize;
+                                        for (row_idx, row) in galley.rows.iter().enumerate() {
+                                            let draw_line = row_idx == 0 || galley.rows.get(row_idx.saturating_sub(1)).map(|r| r.ends_with_newline).unwrap_or(false);
+                                            if draw_line {
+                                                let one_based = line_no + 1;
+                                                let y = galley_pos.y + row.rect.min.y;
+                                                let h = row.rect.height().max(self.fontsize + 4.0);
+                                                let rect = egui::Rect::from_min_max(
+                                                    egui::pos2(output.response.rect.min.x, y),
+                                                    egui::pos2(output.response.rect.max.x, y + h),
+                                                );
+                                                if self.zebra_stripes && line_no % 2 == 1 && !self.error_lines.contains(&one_based) {
+                                                    painter.rect_filled(rect, 0.0, stripe_color);
+                                                }
+                                                if self.error_lines.contains(&one_based) {
+                                                    painter.rect_filled(rect, 0.0, err_color);
+                                                    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 90, 90, 90)), egui::StrokeKind::Inside);
+                                                }
+                                                line_no += 1;
+                                            }
+                                        }
+                                    }
+                                    text_edit_output = Some(output);
+                                });
+                        });
                     });
             });
         };
         if self.vscroll {
-            egui::ScrollArea::vertical()
-                .id_salt(format!("{}_outer_scroll", self.id))
-                .stick_to_bottom(self.stick_to_bottom)
-                .show(ui, code_editor);
+            // Vertical scrolling is handled by the shared inner ScrollArea so gutter+code stay in sync.
+            code_editor(ui);
         } else {
             code_editor(ui);
         }

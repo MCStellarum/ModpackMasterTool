@@ -2,6 +2,7 @@ mod app;
 mod code_editor;
 mod instances;
 mod kubejs;
+mod lsp;
 mod modpack;
 mod quests;
 mod util;
@@ -114,7 +115,7 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
             .with_min_inner_size([1000.0, 700.0])
-            .with_title("PackBench - KubeJS & FTBQuests Workbench"),
+            .with_title("PackBench - Modpack Workbench"),
         ..Default::default()
     };
 

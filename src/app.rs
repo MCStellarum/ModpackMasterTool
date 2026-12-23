@@ -52,16 +52,19 @@ use crate::quests::loader::{load_quests_dir, save_quest_file};
 use crate::quests::model::{self, summarize_quests, QuestFile, QuestFileKind};
 use crate::util::snbt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Tab {
     Dashboard,
     KubeJs,
+    Configs,
     Quests,
     Mods,
     Items,
     PackTools,
     Database,
     CrashLogs,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +362,7 @@ pub struct PackBenchApp {
     selected_script: Option<usize>,
     script_text: String,
     script_dirty: bool,
+    open_script_tabs: Vec<OpenScriptTab>,
     script_filter: String,
     script_kind_filter: Option<ScriptKind>,
     new_script_name: String,
@@ -372,6 +376,13 @@ pub struct PackBenchApp {
     kube_last_snapshot_text: String,
     kube_show_shoots: bool,
     kube_shoot_filter: String,
+    kube_show_find_replace: bool,
+    kube_find_query: String,
+    kube_replace_query: String,
+    kube_last_find_idx: Option<usize>,
+    kube_auto_indent: bool,
+    kube_max_open_tabs: usize,
+    kube_zebra_stripes: bool,
     ui: UiVisibility,
 
     // Quests
@@ -418,9 +429,24 @@ pub struct PackBenchApp {
     crash_log_text: String,
     crash_log_filter: String,
     crash_logs_last_refresh: Option<std::time::Instant>,
+    crash_logs_auto_refresh: bool,
+    crash_logs_tail: bool,
     probejs_ids: Vec<String>,
     probejs_last_scan: Option<std::time::Instant>,
     probejs_scan_path: Option<std::path::PathBuf>,
+
+    // LSP (optional, external language server)
+    lsp_client: Option<crate::lsp::LspClient>,
+    lsp_rx: Option<std::sync::mpsc::Receiver<crate::lsp::LspEvent>>,
+    lsp_status: String,
+    lsp_command: String,
+    lsp_enabled: bool,
+    lsp_doc_version: i32,
+    lsp_open_uri: Option<String>,
+    lsp_open_path: Option<PathBuf>,
+    lsp_diagnostics: std::collections::BTreeMap<String, Vec<crate::lsp::LspDiagnostic>>, // uri -> diagnostics
+    lsp_last_change_at: Option<std::time::Instant>,
+    lsp_last_sent_change_at: Option<std::time::Instant>,
 
     // Quest art assets
     quest_asset_filter: String,
@@ -447,6 +473,14 @@ pub struct PackBenchApp {
     selected_fancymenu_file: Option<usize>,
     fancymenu_file_text: String,
     fancymenu_file_dirty: bool,
+
+    // Configs
+    config_project: ConfigProject,
+    selected_config: Option<usize>,
+    config_text: String,
+    config_dirty: bool,
+    config_filter: String,
+    config_source_filter: ConfigSourceFilter,
 }
 
 
@@ -460,6 +494,46 @@ struct QuestMapImage {
     h: f64,
     rotation: f64,
     order: i64,
+}
+
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigFileEntry {
+    path: PathBuf,
+    rel: String,   // relative to source root
+    source: String, // config / defaultconfigs / world-serverconfig
+    world: String,  // save/world name for world-serverconfig, else empty
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConfigProject {
+    files: Vec<ConfigFileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigSourceFilter {
+    All,
+    Config,
+    DefaultConfigs,
+    WorldServerConfig,
+}
+
+impl ConfigSourceFilter {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Config => "config/",
+            Self::DefaultConfigs => "defaultconfigs/",
+            Self::WorldServerConfig => "world serverconfig",
+        }
+    }
+}
+#[derive(Debug, Clone)]
+struct OpenScriptTab {
+    script_idx: usize,
+    text: String,
+    dirty: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -509,11 +583,110 @@ impl UiVisibility {
         }
     }
 }
+#[derive(Default, Clone)]
+struct ConfigTreeNode {
+    children: std::collections::BTreeMap<String, ConfigTreeNode>,
+    file_idx: Option<usize>,
+}
+
+fn insert_config_tree_path(node: &mut ConfigTreeNode, parts: &[&str], file_idx: usize) {
+    if parts.is_empty() { return; }
+    if parts.len() == 1 {
+        let entry = node.children.entry(parts[0].to_string()).or_default();
+        entry.file_idx = Some(file_idx);
+        return;
+    }
+    let entry = node.children.entry(parts[0].to_string()).or_default();
+    insert_config_tree_path(entry, &parts[1..], file_idx);
+}
+
+fn count_config_tree_files(node: &ConfigTreeNode) -> usize {
+    let mut n = if node.file_idx.is_some() { 1 } else { 0 };
+    for c in node.children.values() { n += count_config_tree_files(c); }
+    n
+}
+
+fn config_file_icon(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "toml" => "⚙",
+        "json" | "json5" | "mcmeta" => "{}",
+        "yaml" | "yml" => "≡",
+        "cfg" | "conf" | "ini" | "properties" => "⚙",
+        "txt" | "md" | "log" => "🗎",
+        "js" | "ts" => "JS",
+        "xml" => "<>",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" => "🖼",
+        "jar" | "zip" => "📦",
+        "nbt" | "snbt" => "N",
+        "lang" => "🌐",
+        _ => "•",
+    }
+}
+
+fn render_config_tree_ui(
+    ui: &mut egui::Ui,
+    node: &ConfigTreeNode,
+    selected: Option<usize>,
+    dirty: bool,
+    open_idx: &mut Option<usize>,
+    filter_active: bool,
+    depth: usize,
+    parent_id: &str,
+) {
+    let mut dirs: Vec<(&String, &ConfigTreeNode)> = node.children.iter().collect();
+    dirs.sort_by(|a, b| {
+        let a_dir = !a.1.children.is_empty();
+        let b_dir = !b.1.children.is_empty();
+        b_dir.cmp(&a_dir).then(a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+
+    for (name, child) in dirs {
+        let is_dir = !child.children.is_empty();
+        if is_dir {
+            let header = format!("📁 {}", name);
+            let id = format!("{}/{}", parent_id, name);
+            egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
+                .id_salt(("cfg_tree_dir", id.as_str()))
+                .default_open(filter_active || depth <= 1)
+                .show(ui, |ui| {
+                    if let Some(idx) = child.file_idx {
+                        let is_sel = selected == Some(idx);
+                        let is_dirty = is_sel && dirty;
+                        let icon = config_file_icon(name);
+                        let mut label = format!("{} {}", icon, name);
+                        if is_dirty { label.push_str(" *"); }
+                        let rich = if is_sel {
+                            egui::RichText::new(label).monospace().strong().color(egui::Color32::from_rgb(140, 220, 180))
+                        } else {
+                            egui::RichText::new(label).monospace()
+                        };
+                        if ui.selectable_label(is_sel, rich).clicked() { *open_idx = Some(idx); }
+                    }
+                    render_config_tree_ui(ui, child, selected, dirty, open_idx, filter_active, depth + 1, &id);
+                });
+        } else if let Some(idx) = child.file_idx {
+            let is_sel = selected == Some(idx);
+            let is_dirty = is_sel && dirty;
+            let icon = config_file_icon(name);
+            let mut label = format!("{} {}", icon, name);
+            if is_dirty { label.push_str(" *"); }
+            let rich = if is_sel {
+                egui::RichText::new(label).monospace().strong().color(egui::Color32::from_rgb(140, 220, 180))
+            } else {
+                egui::RichText::new(label).monospace()
+            };
+            if ui.selectable_label(is_sel, rich).clicked() { *open_idx = Some(idx); }
+        }
+    }
+}
+
 impl PackBenchApp {
     pub fn new(_cc: &eframe::CreationContext<'_>, modpack_path: Option<PathBuf>) -> Self {
         let app_state = AppState::load();
         let mut app = Self {
-            tab: Tab::Dashboard,
+            tab: if app_state.remember_last_tab { serde_json::from_value(serde_json::Value::String(app_state.last_tab.clone())).unwrap_or(Tab::Dashboard) } else { Tab::Dashboard },
             theme: ThemeMode::Dark,
             modpack_path_input: modpack_path
                 .as_ref()
@@ -528,6 +701,9 @@ impl PackBenchApp {
             selected_script: None,
             script_text: String::new(),
             script_dirty: false,
+            open_script_tabs: Vec::new(),
+            kube_max_open_tabs: 8,
+            kube_zebra_stripes: false,
             script_filter: String::new(),
             script_kind_filter: None,
             new_script_name: String::new(),
@@ -541,6 +717,11 @@ impl PackBenchApp {
             kube_last_snapshot_text: String::new(),
             kube_show_shoots: false,
             kube_shoot_filter: String::new(),
+            kube_show_find_replace: false,
+            kube_find_query: String::new(),
+            kube_replace_query: String::new(),
+            kube_last_find_idx: None,
+            kube_auto_indent: true,
             ui: UiVisibility::default_on(),
             quest_files: Vec::new(),
             selected_quest_file: None,
@@ -584,9 +765,22 @@ impl PackBenchApp {
             crash_log_text: String::new(),
             crash_log_filter: String::new(),
             crash_logs_last_refresh: None,
+            crash_logs_auto_refresh: true,
+            crash_logs_tail: false,
             probejs_ids: Vec::new(),
             probejs_last_scan: None,
             probejs_scan_path: None,
+            lsp_client: None,
+            lsp_rx: None,
+            lsp_status: "LSP: not started".to_string(),
+            lsp_command: "typescript-language-server --stdio".to_string(),
+            lsp_enabled: true,
+            lsp_doc_version: 1,
+            lsp_open_uri: None,
+            lsp_open_path: None,
+            lsp_diagnostics: std::collections::BTreeMap::new(),
+            lsp_last_change_at: None,
+            lsp_last_sent_change_at: None,
             quest_asset_filter: String::new(),
             app_state,
             icon_texture_cache: std::collections::HashMap::new(),
@@ -610,6 +804,13 @@ impl PackBenchApp {
             selected_fancymenu_file: None,
             fancymenu_file_text: String::new(),
             fancymenu_file_dirty: false,
+
+            config_project: ConfigProject::default(),
+            selected_config: None,
+            config_text: String::new(),
+            config_dirty: false,
+            config_filter: String::new(),
+            config_source_filter: ConfigSourceFilter::All,
         };
 
         app.refresh_scanned_instances();
@@ -637,6 +838,11 @@ impl PackBenchApp {
             self.selected_script = None;
             self.script_text.clear();
             self.script_dirty = false;
+            self.open_script_tabs.clear();
+            self.kube_undo.clear();
+            self.kube_redo.clear();
+            self.kube_last_snapshot_text.clear();
+            self.kube_last_edit_at = None;
 
             // quests
             self.quest_files = mp.ftbquests.as_ref()
@@ -675,6 +881,7 @@ impl PackBenchApp {
             }
             let _ = self.app_state.save();
             self.refresh_pack_tools(&mp);
+            self.refresh_config_project();
             self.kickoff_icon_preload();
             Ok(())
         })();
@@ -701,7 +908,15 @@ impl PackBenchApp {
                     Ok(Some(v)) => { cached += 1; v }
                     Ok(None) if force_scan_missing => {
                         match crate::modpack::jar_scan::scan_jar_contents(&jar.jar_path, &mod_id) {
-                            Ok(mut v) => { if v.mod_id.is_empty() { v.mod_id = mod_id.clone(); } if db.store_scan(&fp, &jar.jar_path, jar, &v).is_err() { errors += 1; } scanned += 1; v }
+                            Ok(mut v) => {
+                                if v.mod_id.is_empty() { v.mod_id = mod_id.clone(); }
+                                match db.store_scan(&fp, &jar.jar_path, jar, &v) {
+                                    Ok(true) => { scanned += 1; }
+                                    Ok(false) => { /* empty scan (no items/assets/names) not stored */ }
+                                    Err(_) => { errors += 1; }
+                                }
+                                v
+                            }
                             Err(_) => { errors += 1; continue; }
                         }
                     }
@@ -743,9 +958,11 @@ impl PackBenchApp {
                 match crate::modpack::jar_scan::scan_jar_contents(&jar.jar_path, &jar.mod_id.clone().unwrap_or_else(|| sel.clone())) {
                     Ok(mut scan) => {
                         if scan.mod_id.is_empty() { scan.mod_id = sel.clone(); }
-                        let _ = db.store_scan(&fp, &jar.jar_path, jar, &scan);
-                        scans.push(scan);
-                        did = true;
+                        match db.store_scan(&fp, &jar.jar_path, jar, &scan) {
+                            Ok(true) => { scans.push(scan); did = true; }
+                            Ok(false) => { self.mod_scan_status = "Scan had no items/assets/names; nothing stored.".into(); did = true; }
+                            Err(e) => { err = Some(format!("Store failed: {e:#}")); break; }
+                        }
                     }
                     Err(e) => { err = Some(format!("Rescan failed for {}: {e:#}", jar.jar_path.display())); break; }
                 }
@@ -903,6 +1120,269 @@ impl PackBenchApp {
         proj.scripts.get(idx).map(|s| s.path.clone())
     }
 
+    fn kube_sync_active_tab(&mut self) {
+        let Some(active) = self.selected_script else { return; };
+        if let Some(tab) = self.open_script_tabs.iter_mut().find(|t| t.script_idx == active) {
+            tab.text = self.script_text.clone();
+            tab.dirty = self.script_dirty;
+        } else {
+            self.open_script_tabs.push(OpenScriptTab {
+                script_idx: active,
+                text: self.script_text.clone(),
+                dirty: self.script_dirty,
+            });
+            self.kube_enforce_tab_limit();
+        }
+    }
+
+    fn lsp_poll(&mut self) {
+        let Some(rx) = self.lsp_rx.as_ref() else { return; };
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() { events.push(ev); }
+        for ev in events {
+            match ev {
+                crate::lsp::LspEvent::Status(s) => self.lsp_status = s,
+                crate::lsp::LspEvent::Error(s) => {
+                    self.lsp_status = format!("LSP error: {}", s);
+                    self.lsp_client = None;
+                    self.lsp_open_uri = None;
+                }
+                crate::lsp::LspEvent::Diagnostics { uri, items } => {
+                    self.lsp_diagnostics.insert(uri, items);
+                }
+            }
+        }
+    }
+
+    fn lsp_root(&self) -> Option<PathBuf> {
+        if let Some(mp) = &self.modpack {
+            if let Some(k) = &mp.kubejs { return Some(k.clone()); }
+            return Some(mp.root.clone());
+        }
+        None
+    }
+
+    fn lsp_start(&mut self) {
+        self.lsp_stop();
+        let Some(root) = self.lsp_root() else {
+            self.lsp_status = "LSP: load a modpack first".into();
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        match crate::lsp::LspClient::spawn(&self.lsp_command, &root, tx) {
+            Ok(client) => {
+                self.lsp_status = format!("LSP running: {}", self.lsp_command);
+                self.lsp_client = Some(client);
+                self.lsp_rx = Some(rx);
+                self.lsp_enabled = true;
+                // open current file if any
+                self.lsp_sync_current_file(true);
+            }
+            Err(e) => {
+                self.lsp_status = format!("LSP start failed: {e:#}");
+                self.lsp_client = None;
+                self.lsp_rx = None;
+                self.lsp_enabled = false;
+            }
+        }
+    }
+
+    fn lsp_stop(&mut self) {
+        if let Some(mut c) = self.lsp_client.take() {
+            c.shutdown();
+        }
+        self.lsp_rx = None;
+        self.lsp_open_uri = None;
+        self.lsp_open_path = None;
+        self.lsp_enabled = false;
+        self.lsp_status = "LSP: stopped".into();
+    }
+
+    fn lsp_current_path(&self) -> Option<PathBuf> {
+        let proj = self.kube_project.as_ref()?;
+        let idx = self.selected_script?;
+        proj.scripts.get(idx).map(|s| s.path.clone())
+    }
+
+    fn lsp_sync_current_file(&mut self, force_open: bool) {
+        if !self.lsp_enabled { return; }
+        let Some(path) = self.lsp_current_path() else { return; };
+        if crate::lsp::language_id_for_path(&path).is_none() { return; }
+        let uri = crate::lsp::path_to_file_uri(&path);
+        let text = self.script_text.clone();
+
+        let need_open = force_open || self.lsp_open_uri.as_ref() != Some(&uri);
+        if need_open {
+            // Close previous doc if different
+            if let Some(prev) = self.lsp_open_uri.clone() {
+                if prev != uri {
+                    if let Some(prev_path) = self.lsp_open_path.clone() {
+                        if let Some(client) = self.lsp_client.as_mut() { let _ = client.did_close(&prev_path); }
+                    }
+                }
+            }
+            if let Some(client) = self.lsp_client.as_mut() {
+                match client.did_open(&path, &text) {
+                    Ok(_) => {
+                        self.lsp_open_uri = Some(uri.clone());
+                        self.lsp_open_path = Some(path.clone());
+                        self.lsp_doc_version = 1;
+                        self.lsp_last_sent_change_at = Some(std::time::Instant::now());
+                        self.lsp_status = format!("LSP opened {}", path.file_name().and_then(|s| s.to_str()).unwrap_or("file"));
+                    }
+                    Err(e) => {
+                        self.lsp_status = format!("LSP didOpen failed: {e:#}");
+                    }
+                }
+            }
+        } else {
+            // change (debounced)
+            let due = match (self.lsp_last_change_at, self.lsp_last_sent_change_at) {
+                (Some(changed), Some(sent)) => changed > sent && changed.elapsed() >= std::time::Duration::from_millis(500),
+                (Some(changed), None) => changed.elapsed() >= std::time::Duration::from_millis(500),
+                _ => false,
+            };
+            if !due { return; }
+            self.lsp_doc_version = self.lsp_doc_version.saturating_add(1);
+            let ver = self.lsp_doc_version;
+            if let Some(client) = self.lsp_client.as_mut() {
+                match client.did_change(&path, &text, ver) {
+                    Ok(_) => self.lsp_last_sent_change_at = Some(std::time::Instant::now()),
+                    Err(e) => self.lsp_status = format!("LSP didChange failed: {e:#}"),
+                }
+            }
+        }
+    }
+
+    fn lsp_uri_to_open_path(&self, _uri: &str) -> Option<PathBuf> {
+        self.lsp_open_path.clone().or_else(|| self.lsp_current_path())
+    }
+
+    fn lsp_save_notify(&mut self) {
+        if !self.lsp_enabled { return; }
+        let Some(path) = self.lsp_current_path() else { return; };
+        let text = self.script_text.clone();
+        if let Some(client) = self.lsp_client.as_mut() {
+            let _ = client.did_save(&path, &text);
+        }
+    }
+
+    fn kube_enforce_tab_limit(&mut self) {
+        let limit = self.kube_max_open_tabs.max(1);
+        while self.open_script_tabs.len() > limit {
+            // Prefer dropping a non-active, non-dirty tab; else oldest non-active; else oldest.
+            let active = self.selected_script;
+            let mut drop_idx = None;
+            for (i, t) in self.open_script_tabs.iter().enumerate() {
+                if Some(t.script_idx) != active && !t.dirty { drop_idx = Some(i); break; }
+            }
+            if drop_idx.is_none() {
+                for (i, t) in self.open_script_tabs.iter().enumerate() {
+                    if Some(t.script_idx) != active { drop_idx = Some(i); break; }
+                }
+            }
+            let idx = drop_idx.unwrap_or(0);
+            self.open_script_tabs.remove(idx);
+        }
+    }
+
+    fn kube_open_script(&mut self, idx: usize) {
+        let Some(proj) = self.kube_project.as_ref() else { return; };
+        let Some(s) = proj.scripts.get(idx).cloned() else { return; };
+
+        // Save current editor state into active tab.
+        self.kube_sync_active_tab();
+
+        if self.selected_script == Some(idx) {
+            return;
+        }
+
+        // If already open, just switch to it.
+        if let Some(tab) = self.open_script_tabs.iter().find(|t| t.script_idx == idx).cloned() {
+            self.selected_script = Some(idx);
+            self.script_text = tab.text;
+            self.script_dirty = tab.dirty;
+            self.kube_undo.clear();
+            self.kube_redo.clear();
+            self.kube_last_snapshot_text = self.script_text.clone();
+            self.kube_last_edit_at = None;
+            self.status = format!("Switched to {}", s.rel);
+            return;
+        }
+
+        // Enforce limit before opening a new tab (keep active tab).
+        let limit = self.kube_max_open_tabs.max(1);
+        if self.open_script_tabs.len() >= limit {
+            // Try to evict a non-active clean tab.
+            if let Some(pos) = self.open_script_tabs.iter().position(|t| Some(t.script_idx) != self.selected_script && !t.dirty) {
+                self.open_script_tabs.remove(pos);
+            } else if let Some(pos) = self.open_script_tabs.iter().position(|t| Some(t.script_idx) != self.selected_script) {
+                // Dirty non-active tab would be lost; block to avoid data loss.
+                self.status = format!("Open tabs limit reached ({}). Save/close a tab first.", limit);
+                return;
+            } else {
+                self.status = format!("Open tabs limit reached ({}).", limit);
+                return;
+            }
+        }
+
+        match std::fs::read_to_string(&s.path) {
+            Ok(text) => {
+                self.selected_script = Some(idx);
+                self.script_text = text.clone();
+                self.script_dirty = false;
+                self.kube_undo.clear();
+                self.kube_redo.clear();
+                self.kube_last_snapshot_text = self.script_text.clone();
+                self.kube_last_edit_at = None;
+                self.open_script_tabs.push(OpenScriptTab {
+                    script_idx: idx,
+                    text: self.script_text.clone(),
+                    dirty: false,
+                });
+                self.kube_enforce_tab_limit();
+                self.kube_log(format!("Opened script {}", s.rel));
+                self.status = format!("Opened {}", s.rel);
+            }
+            Err(e) => {
+                self.status = format!("Failed to read {}: {e}", s.rel);
+            }
+        }
+    }
+
+    fn kube_close_tab(&mut self, idx: usize) {
+        let was_active = self.selected_script == Some(idx);
+        if was_active {
+            self.kube_sync_active_tab();
+        }
+        if let Some(pos) = self.open_script_tabs.iter().position(|t| t.script_idx == idx) {
+            // Avoid closing dirty tab silently.
+            if self.open_script_tabs[pos].dirty {
+                self.status = "Tab has unsaved changes. Save before closing.".into();
+                self.selected_script = Some(idx);
+                self.script_text = self.open_script_tabs[pos].text.clone();
+                self.script_dirty = true;
+                return;
+            }
+            self.open_script_tabs.remove(pos);
+        }
+        if was_active {
+            if let Some(next) = self.open_script_tabs.last().cloned() {
+                self.selected_script = Some(next.script_idx);
+                self.script_text = next.text;
+                self.script_dirty = next.dirty;
+            } else {
+                self.selected_script = None;
+                self.script_text.clear();
+                self.script_dirty = false;
+            }
+            self.kube_undo.clear();
+            self.kube_redo.clear();
+            self.kube_last_snapshot_text = self.script_text.clone();
+            self.kube_last_edit_at = None;
+        }
+    }
+
     fn kube_snapshot(&self, label: impl Into<String>) -> KubeSnapshot {
         KubeSnapshot {
             script_text: self.script_text.clone(),
@@ -914,6 +1394,15 @@ impl PackBenchApp {
 
     fn kube_sync_snapshot_baseline(&mut self) {
         self.kube_last_snapshot_text = self.script_text.clone();
+    }
+
+    pub fn save_current_tab_state(&mut self) {
+        if !self.app_state.remember_last_tab { return; }
+        let tab_name = serde_json::to_value(self.tab).ok().and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_else(|| "dashboard".to_string());
+        if self.app_state.last_tab != tab_name {
+            self.app_state.last_tab = tab_name;
+            let _ = self.app_state.save();
+        }
     }
 
     fn kube_push_undo(&mut self, label: impl Into<String>) {
@@ -984,10 +1473,118 @@ impl PackBenchApp {
         }
     }
 
+    fn kube_find_next(&mut self) {
+        let q = self.kube_find_query.clone();
+        if q.is_empty() { self.status = "Find: empty query.".into(); return; }
+        let hay = self.script_text.clone();
+        let start = self.kube_last_find_idx.unwrap_or(0);
+        let start = start.min(hay.len());
+        let found = hay[start..].find(&q).map(|i| start + i).or_else(|| hay.find(&q));
+        if let Some(i) = found {
+            self.kube_last_find_idx = Some(i + q.len());
+            self.status = format!("Found at char {}.", i);
+            // no direct cursor control in this editor; show status only
+        } else {
+            self.status = "Find: no match.".into();
+        }
+    }
+
+    fn kube_replace_one(&mut self) {
+        let q = self.kube_find_query.clone();
+        let r = self.kube_replace_query.clone();
+        if q.is_empty() { self.status = "Replace: empty find query.".into(); return; }
+        let start = self.kube_last_find_idx.unwrap_or(0).saturating_sub(q.len());
+        let hay = self.script_text.clone();
+        let found = hay[start..].find(&q).map(|i| start + i).or_else(|| hay.find(&q));
+        if let Some(i) = found {
+            self.kube_push_undo("Replace one");
+            self.script_text.replace_range(i..i+q.len(), &r);
+            self.script_dirty = true;
+            self.kube_last_find_idx = Some(i + r.len());
+            self.kube_sync_snapshot_baseline();
+            self.status = "Replaced one match.".into();
+        } else {
+            self.status = "Replace: no match.".into();
+        }
+    }
+
+    fn kube_replace_all(&mut self) {
+        let q = self.kube_find_query.clone();
+        let r = self.kube_replace_query.clone();
+        if q.is_empty() { self.status = "Replace all: empty find query.".into(); return; }
+        let count = self.script_text.matches(&q).count();
+        if count == 0 { self.status = "Replace all: no matches.".into(); return; }
+        self.kube_push_undo("Replace all");
+        self.script_text = self.script_text.replace(&q, &r);
+        self.script_dirty = true;
+        self.kube_last_find_idx = None;
+        self.kube_sync_snapshot_baseline();
+        self.status = format!("Replaced {} match(es).", count);
+    }
+
+    fn kube_format_with_prettier(&mut self) {
+        let Some(path) = self.selected_script_path() else { self.status = "No script selected to format.".into(); return; };
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        if !matches!(ext.as_str(), "js" | "mjs" | "cjs" | "ts" | "json") {
+            self.status = "Prettier format: unsupported file type (use .js/.ts/.json).".into();
+            return;
+        }
+
+        // Try local prettier first, then npx fallback.
+        let mut attempts: Vec<(String, Vec<String>)> = Vec::new();
+        attempts.push(("npx".into(), vec!["--yes".into(), "prettier".into(), "--stdin-filepath".into(), path.display().to_string()]));
+        attempts.push(("prettier".into(), vec!["--stdin-filepath".into(), path.display().to_string()]));
+
+        let mut last_err = String::new();
+        for (cmd, args) in attempts {
+            let mut c = std::process::Command::new(&cmd);
+            c.args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = match c.spawn() {
+                Ok(ch) => ch,
+                Err(e) => { last_err = format!("{}: {e}", cmd); continue; }
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                if let Err(e) = stdin.write_all(self.script_text.as_bytes()) {
+                    last_err = format!("{} stdin: {e}", cmd); let _ = child.kill(); continue;
+                }
+            }
+            let out = match child.wait_with_output() {
+                Ok(o) => o,
+                Err(e) => { last_err = format!("{} wait: {e}", cmd); continue; }
+            };
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                last_err = format!("{} failed: {}", cmd, stderr.lines().next().unwrap_or("unknown error"));
+                continue;
+            }
+            let formatted = String::from_utf8_lossy(&out.stdout).to_string();
+            if formatted == self.script_text {
+                self.status = "Prettier: already formatted.".into();
+                return;
+            }
+            self.kube_push_undo("Format with Prettier");
+            self.script_text = formatted;
+            self.script_dirty = true;
+            self.kube_sync_snapshot_baseline();
+            self.status = "Formatted with Prettier.".into();
+            self.kube_log("Formatted script with Prettier");
+            return;
+        }
+        self.status = format!("Prettier format failed: {}", last_err);
+    }
+
     fn save_current_script(&mut self) {
         let Some(path) = self.selected_script_path() else { self.status = "No script selected.".into(); return; };
         match std::fs::write(&path, &self.script_text) {
-            Ok(_) => { self.script_dirty = false; self.status = format!("Saved {}", path.display()); }
+            Ok(_) => {
+                self.script_dirty = false;
+                self.kube_sync_active_tab();
+                self.status = format!("Saved {}", path.display());
+            }
             Err(e) => { self.status = format!("Save failed: {e}"); }
         }
     }
@@ -1186,19 +1783,21 @@ impl eframe::App for PackBenchApp {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(egui::RichText::new("PackBench").strong());
-                ui.label(egui::RichText::new("KubeJS + FTBQuests Workbench").weak());
+                ui.label(egui::RichText::new("Modpack Workbench").weak());
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Dashboard, "Dashboard");
                 ui.selectable_value(&mut self.tab, Tab::KubeJs, "KubeJS");
+                ui.selectable_value(&mut self.tab, Tab::Configs, "Configs");
                 ui.selectable_value(&mut self.tab, Tab::Quests, "Quests");
                 ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
                 ui.selectable_value(&mut self.tab, Tab::Items, "Items / Groups");
                 ui.selectable_value(&mut self.tab, Tab::PackTools, "Pack Tools");
                 ui.selectable_value(&mut self.tab, Tab::Database, "Database");
                 ui.selectable_value(&mut self.tab, Tab::CrashLogs, "Logs");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
                 ui.separator();
                 ui.label("Modpack:");
-                ui.add(egui::TextEdit::singleline(&mut self.modpack_path_input).desired_width(360.0).hint_text("Path to Prism instance or minecraft folder"));
+                ui.add(egui::TextEdit::singleline(&mut self.modpack_path_input).desired_width(260.0).hint_text("Path to Prism instance or minecraft folder"));
                 if ui.button("Load").clicked() {
                     let p = PathBuf::from(self.modpack_path_input.trim().trim_matches('"'));
                     match self.load_modpack(&p) {
@@ -1212,10 +1811,19 @@ impl eframe::App for PackBenchApp {
                 if ui.button("Save").clicked() {
                     self.save_current_as_instance();
                 }
+                if ui.button("Settings").clicked() {
+                    self.tab = Tab::Settings;
+                    self.save_current_tab_state();
+                }
                 ui.separator();
                 let mut resume = self.app_state.resume_last_project;
                 if ui.checkbox(&mut resume, "Resume last project on launch").changed() {
                     self.app_state.resume_last_project = resume;
+                    let _ = self.app_state.save();
+                }
+                let mut remember_tab = self.app_state.remember_last_tab;
+                if ui.checkbox(&mut remember_tab, "Remember last tab").changed() {
+                    self.app_state.remember_last_tab = remember_tab;
                     let _ = self.app_state.save();
                 }
                 ui.separator();
@@ -1242,15 +1850,21 @@ impl eframe::App for PackBenchApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            let prev_tab = self.tab;
             match self.tab {
                 Tab::Dashboard => self.ui_dashboard(ui),
                 Tab::KubeJs => self.ui_kubejs(ui),
+                Tab::Configs => self.ui_configs(ui),
                 Tab::Quests => self.ui_quests(ui),
                 Tab::Mods => self.ui_mods(ui),
                 Tab::Items => self.ui_items(ui),
                 Tab::PackTools => self.ui_pack_tools(ui),
                 Tab::Database => self.ui_database(ui),
                 Tab::CrashLogs => self.ui_crash_logs(ui),
+                Tab::Settings => self.ui_settings(ui),
+            }
+            if self.tab != prev_tab {
+                self.save_current_tab_state();
             }
         });
     }
@@ -1280,6 +1894,163 @@ impl PackBenchApp {
         ctx.set_visuals(visuals);
     }
 
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Settings");
+        ui.small("App and editor settings. LSP is local (stdio) — no hosted server required.");
+        ui.add_space(8.0);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Behavior").strong());
+            let mut resume = self.app_state.resume_last_project;
+            if ui.checkbox(&mut resume, "Resume last project on launch").changed() {
+                self.app_state.resume_last_project = resume;
+                let _ = self.app_state.save();
+            }
+            let mut remember_tab = self.app_state.remember_last_tab;
+            if ui.checkbox(&mut remember_tab, "Remember last tab on launch (default on)").changed() {
+                self.app_state.remember_last_tab = remember_tab;
+                if remember_tab {
+                    self.app_state.last_tab = serde_json::to_value(self.tab).ok().and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_else(|| "dashboard".to_string());
+                }
+                let _ = self.app_state.save();
+            }
+        });
+
+        ui.add_space(8.0);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Default launcher locations (CurseForge / Prism / MultiMC / Modrinth)").strong());
+            ui.small("Detected common defaults for this OS. Add one, or add all detected folders that exist.");
+            let defaults = instances::default_instance_folders();
+            let mut add_one: Option<String> = None;
+            let mut add_all = false;
+            ui.horizontal(|ui| {
+                if ui.button("Add all detected").clicked() { add_all = true; }
+            });
+            ui.add_space(4.0);
+            for d in &defaults {
+                let already = self.instance_library.folders.iter().any(|f| f == &d.path);
+                ui.horizontal_wrapped(|ui| {
+                    let status = if d.exists { "found" } else { "not found" };
+                    let label = format!("[{}] {}  —  {}", d.launcher, status, d.path);
+                    if already {
+                        ui.add_enabled(false, egui::Button::new("Added"));
+                    } else if ui.button("Add").clicked() {
+                        add_one = Some(d.path.clone());
+                    }
+                    if d.exists { ui.label(label); } else { ui.label(egui::RichText::new(label).weak()); }
+                });
+            }
+            if add_all {
+                let mut added = 0usize;
+                let mut found = 0usize;
+                for d in defaults.iter().filter(|d| d.exists) {
+                    found += 1;
+                    if self.instance_library.add_folder(d.path.clone()) { added += 1; }
+                }
+                self.refresh_scanned_instances();
+                self.persist_instance_library();
+                self.status = format!("Added {} default folder(s) ({} detected).", added, found);
+            } else if let Some(path) = add_one {
+                let existed = instances::scan_folder(&path).len();
+                let added = self.instance_library.add_folder(path.clone());
+                self.refresh_scanned_instances();
+                self.persist_instance_library();
+                self.status = if added {
+                    format!("Added folder ({} instance(s) found): {}", existed, path)
+                } else {
+                    format!("Folder already saved ({} instance(s) found): {}", existed, path)
+                };
+            }
+        });
+
+        ui.add_space(8.0);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Paths / instance folders").strong());
+            ui.horizontal(|ui| {
+                ui.label("Folder path:");
+                ui.add(egui::TextEdit::singleline(&mut self.new_folder_input).desired_width(420.0).hint_text("Folder that contains instance folders"));
+                if ui.button("Add folder").clicked() { self.add_folder_from_input(); }
+                if ui.button("Browse + add folder").clicked() { self.pick_and_add_folder(); }
+                if ui.button("Rescan folders").clicked() {
+                    self.refresh_scanned_instances();
+                    self.status = format!("Scanned {} folder(s), found {} instance(s).", self.instance_library.folders.len(), self.scanned_instances.len());
+                }
+            });
+            ui.small(format!("Library file: {}", instances::config_location_label()));
+            ui.small(format!("State file: {}", instances::state_location_label()));
+        });
+
+        ui.add_space(8.0);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Editor").strong());
+            ui.horizontal(|ui| {
+                ui.label("Open tabs limit:");
+                let mut limit = self.kube_max_open_tabs as i64;
+                if ui.add(egui::DragValue::new(&mut limit).range(1..=40).speed(1)).changed() {
+                    self.kube_max_open_tabs = limit.clamp(1, 40) as usize;
+                }
+            });
+            ui.checkbox(&mut self.kube_zebra_stripes, "Brighten every other line (subtle)");
+            ui.checkbox(&mut self.kube_auto_indent, "Auto-indent (basic)");
+            ui.small("Zebra stripes are intentionally low-opacity so they don't fight syntax colors.");
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("LSP (JavaScript / TypeScript)").strong());
+            ui.small("Uses a local Language Server Protocol server over stdio. No remote LSP host needed.");
+            ui.small("Recommended JS command: typescript-language-server --stdio (requires Node/npm and the package installed).");
+            ui.checkbox(&mut self.lsp_enabled, "Enable LSP (auto-start when available)");
+            ui.horizontal(|ui| {
+                ui.label("Command:");
+                ui.add(egui::TextEdit::singleline(&mut self.lsp_command).desired_width(360.0));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Start / Restart LSP").clicked() { self.lsp_start(); }
+                if ui.button("Stop LSP").clicked() { self.lsp_stop(); }
+            });
+            ui.small(format!("Status: {}", self.lsp_status));
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Storage / Database").strong());
+            ui.small("Mod scan cache is local SQLite. Store only scans with extracted items/assets/names (empty scans are skipped).");
+            ui.small("Remote SQL server connections are not supported yet. For remote workflows, point the DB path to a synced/mounted folder.");
+            let db_path = self.mod_scan_db.as_ref().map(|d| d.path.display().to_string()).unwrap_or_else(|| "(unavailable)".to_string());
+            ui.label(format!("Current DB: {}", db_path));
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.app_state.mod_db_path).desired_width(520.0).hint_text("Empty = default local SQLite DB"));
+                if ui.button("Apply / Reopen").clicked() {
+                    let p = self.app_state.mod_db_path.trim().to_string();
+                    let res = if p.is_empty() { ModCacheDb::open_default() } else { ModCacheDb::open_path(std::path::PathBuf::from(&p)) };
+                    match res {
+                        Ok(db) => { self.mod_scan_db = Some(db); let _ = self.app_state.save(); self.db_status = "Database opened.".into(); self.refresh_db_view(); }
+                        Err(e) => { self.db_status = format!("Failed to open DB: {e:#}"); }
+                    }
+                }
+                if ui.button("Use default").clicked() {
+                    self.app_state.mod_db_path.clear();
+                    match ModCacheDb::open_default() {
+                        Ok(db) => { self.mod_scan_db = Some(db); let _ = self.app_state.save(); self.db_status = "Using default database.".into(); self.refresh_db_view(); }
+                        Err(e) => self.db_status = format!("Failed to open default DB: {e:#}"),
+                    }
+                }
+            });
+            if !self.db_status.is_empty() { ui.small(&self.db_status); }
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Formatting (Prettier)").strong());
+            ui.small("Formatting runs locally via Prettier CLI (tries `npx --yes prettier ...`, then `prettier ...`).");
+            ui.small("No hosted Prettier server is needed.");
+        });
+    }
+
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -1301,43 +2072,48 @@ impl PackBenchApp {
         });
         ui.add_space(8.0);
         if self.ui.dashboard_summary {
-        if let Some(mp) = &self.modpack {
+        let mp_summary = self.modpack.as_ref().map(|mp| mp.summary());
+        let probe_dirs: Vec<PathBuf> = self.modpack.as_ref().map(|mp| mp.probe_dirs.clone()).unwrap_or_default();
+        let kube_script_count = self.kube_project.as_ref().map(|p| p.scripts.len()).unwrap_or(0);
+        let chapter_count = self.quest_files.iter().filter(|f| f.kind == QuestFileKind::Chapter).count();
+        let quest_count: usize = self.quest_files.iter().map(|f| f.quest_count()).sum();
+        let mod_record_count = self.mod_index.mods.len();
+        let jar_count = self.jar_mods.len();
+        let item_count: usize = self.mod_index.items_by_mod.values().map(|s| s.len()).sum();
+        let ns_count = self.mod_index.items_by_mod.len();
+
+        if let Some(summary) = mp_summary {
             ui.group(|ui| {
-                ui.label(mp.summary());
+                ui.label(summary);
             });
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.group(|ui| {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("KubeJS").strong());
-                        let count = self.kube_project.as_ref().map(|p| p.scripts.len()).unwrap_or(0);
-                        ui.label(format!("{} script/asset files scanned", count));
-                        if ui.button("Open KubeJS workspace").clicked() { self.tab = Tab::KubeJs; }
+                        ui.label(format!("{} script/asset files scanned", kube_script_count));
+                        if ui.button("Open KubeJS workspace").clicked() { self.tab = Tab::KubeJs; self.save_current_tab_state(); }
                     });
                 });
                 ui.group(|ui| {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("FTBQuests").strong());
-                        let chapters = self.quest_files.iter().filter(|f| f.kind == QuestFileKind::Chapter).count();
-                        let quests: usize = self.quest_files.iter().map(|f| f.quest_count()).sum();
-                        ui.label(format!("{} chapters, {} quests total", chapters, quests));
-                        if ui.button("Open Quests workspace").clicked() { self.tab = Tab::Quests; }
+                        ui.label(format!("{} chapters, {} quests total", chapter_count, quest_count));
+                        if ui.button("Open Quests workspace").clicked() { self.tab = Tab::Quests; self.save_current_tab_state(); }
                     });
                 });
                 ui.group(|ui| {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Mods").strong());
-                        ui.label(format!("{} mod records, {} jars scanned", self.mod_index.mods.len(), self.jar_mods.len()));
-                        if ui.button("Open Mods").clicked() { self.tab = Tab::Mods; }
+                        ui.label(format!("{} mod records, {} jars scanned", mod_record_count, jar_count));
+                        if ui.button("Open Mods").clicked() { self.tab = Tab::Mods; self.save_current_tab_state(); }
                     });
                 });
                 ui.group(|ui| {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("Items / Groups").strong());
-                        let items: usize = self.mod_index.items_by_mod.values().map(|s| s.len()).sum();
-                        let nss = self.mod_index.items_by_mod.len();
-                        ui.label(format!("{} item IDs across {} namespaces", items, nss));
-                        if ui.button("Open Items / Groups").clicked() { self.tab = Tab::Items; }
+                        ui.label(format!("{} item IDs across {} namespaces", item_count, ns_count));
+                        if ui.button("Open Items / Groups").clicked() { self.tab = Tab::Items; self.save_current_tab_state(); }
                     });
                 });
             });
@@ -1345,12 +2121,12 @@ impl PackBenchApp {
             ui.add_space(10.0);
             ui.collapsing("ProbeJS / data integration notes", |ui| {
                 ui.label("ProbeJS definitions are used for recipe/item/type autocomplete in-game. This tool detects probe dumps if present.");
-                if mp.probe_dirs.is_empty() {
+                if probe_dirs.is_empty() {
                     ui.label("Status: no ProbeJS dump found in this instance.");
                     ui.label("Tip: run ProbeJS in-game (e.g. /probejs dump) then reload this modpack. Common locations: kubejs/probe, kubejs/config/probejs.json, .probe.");
                 } else {
                     ui.label("Detected ProbeJS-related paths:");
-                    for p in &mp.probe_dirs { ui.monospace(p.display().to_string()); }
+                    for p in &probe_dirs { ui.monospace(p.display().to_string()); }
                 }
             });
             ui.add_space(12.0);
@@ -1365,86 +2141,16 @@ impl PackBenchApp {
 
         if self.ui.dashboard_instances {
         ui.heading("Instances");
-        ui.label("Save a single instance, or bind a folder that contains many instances (Prism/launcher instances folder). Both work.");
+        ui.small("Saved instances and scanned folders. Manage paths/folder settings in the Settings tab.");
         ui.add_space(6.0);
-
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Save current path as instance").clicked() {
-                self.save_current_as_instance();
-            }
-            if ui.button("Browse + add instance folder").clicked() {
-                self.pick_and_add_folder();
-            }
+            if ui.button("Open Settings (paths/folders)").clicked() { self.tab = Tab::Settings; self.save_current_tab_state(); }
             if ui.button("Rescan folders").clicked() {
                 self.refresh_scanned_instances();
                 self.status = format!("Scanned {} folder(s), found {} instance(s).", self.instance_library.folders.len(), self.scanned_instances.len());
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Folder path:");
-            ui.add(egui::TextEdit::singleline(&mut self.new_folder_input).desired_width(420.0).hint_text("Folder that contains instance folders"));
-            if ui.button("Add folder").clicked() {
-                self.add_folder_from_input();
-            }
-        });
 
-        if self.ui.dashboard_defaults {
-        ui.collapsing("Default launcher locations (CurseForge / Prism / MultiMC / Modrinth)", |ui| {
-            ui.small("Detected common defaults for this OS. Add one, or add all detected folders that exist.");
-            let defaults = instances::default_instance_folders();
-            let mut add_one: Option<String> = None;
-            let mut add_all = false;
-            ui.horizontal(|ui| {
-                if ui.button("Add all detected").clicked() {
-                    add_all = true;
-                }
-            });
-            ui.add_space(4.0);
-            for d in &defaults {
-                let already = self.instance_library.folders.iter().any(|f| f == &d.path);
-                ui.horizontal_wrapped(|ui| {
-                    let status = if d.exists { "found" } else { "not found" };
-                    let label = format!("[{}] {}  —  {}", d.launcher, status, d.path);
-                    if already {
-                        ui.add_enabled(false, egui::Button::new("Added"));
-                    } else if ui.button("Add").clicked() {
-                        add_one = Some(d.path.clone());
-                    }
-                    if d.exists {
-                        ui.label(label);
-                    } else {
-                        ui.label(egui::RichText::new(label).weak());
-                    }
-                });
-            }
-            if add_all {
-                let mut added = 0usize;
-                let mut found = 0usize;
-                for d in defaults.iter().filter(|d| d.exists) {
-                    found += 1;
-                    if self.instance_library.add_folder(d.path.clone()) {
-                        added += 1;
-                    }
-                }
-                self.refresh_scanned_instances();
-                self.persist_instance_library();
-                self.status = format!("Added {} default folder(s) ({} detected).", added, found);
-            } else if let Some(path) = add_one {
-                let existed = instances::scan_folder(&path).len();
-                let added = self.instance_library.add_folder(path.clone());
-                self.refresh_scanned_instances();
-                self.persist_instance_library();
-                self.status = if added {
-                    format!("Added folder ({} instance(s) found): {}", existed, path)
-                } else {
-                    format!("Folder already saved ({} instance(s) found): {}", existed, path)
-                };
-            }
-        });
-        }
-
-        ui.label(egui::RichText::new(format!("Library file: {}", instances::config_location_label())).weak().small());
-        ui.label(egui::RichText::new(format!("State file: {}", instances::state_location_label())).weak().small());
         ui.add_space(8.0);
 
         let total_w = ui.available_width().max(400.0);
@@ -1753,18 +2459,32 @@ impl PackBenchApp {
     }
 
     fn ui_crash_logs(&mut self, ui: &mut egui::Ui) {
-        // Auto-refresh logs periodically while tab is open.
-        let should_refresh = self.crash_logs_last_refresh
-            .map(|t| t.elapsed() > std::time::Duration::from_secs(3))
+        // Auto-refresh logs/folder scan periodically while tab is open.
+        let should_refresh = self.crash_logs_auto_refresh && self.crash_logs_last_refresh
+            .map(|t| t.elapsed() > std::time::Duration::from_secs(2))
             .unwrap_or(true);
         if should_refresh {
             self.refresh_crash_logs();
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Logs");
             if ui.button("Refresh now").clicked() { self.refresh_crash_logs(); }
-            ui.small(egui::RichText::new("auto-refreshes every 3s").weak());
+            let mut auto = self.crash_logs_auto_refresh;
+            if ui.checkbox(&mut auto, "Auto-refresh folder scan").changed() {
+                self.crash_logs_auto_refresh = auto;
+                if auto { self.refresh_crash_logs(); }
+            }
+            let mut tail = self.crash_logs_tail;
+            if ui.checkbox(&mut tail, "Tail / follow").changed() {
+                self.crash_logs_tail = tail;
+                if tail { self.crash_logs_auto_refresh = true; self.refresh_crash_logs(); }
+            }
+            if self.crash_logs_tail {
+                ui.small(egui::RichText::new("following (auto-scroll)").weak());
+            } else {
+                ui.small(egui::RichText::new("auto-refresh scans for new files").weak());
+            }
             if let Some(idx) = self.selected_crash_log {
                 if let Some(p) = self.crash_logs.get(idx) {
                     if ui.button("Open file location").clicked() { open_file_location(p); }
@@ -1839,7 +2559,7 @@ impl PackBenchApp {
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::both().auto_shrink([false,false]).show(ui, |ui| {
+                egui::ScrollArea::both().auto_shrink([false,false]).stick_to_bottom(self.crash_logs_tail).show(ui, |ui| {
                     let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| log_syntax_layouter(ui, text, wrap_width);
                     let output = egui::TextEdit::multiline(&mut text_for_display)
                         .font(egui::TextStyle::Monospace)
@@ -1878,6 +2598,267 @@ impl PackBenchApp {
                 ui.small("Click Refresh to scan the loaded instance for crash-reports/logs.");
             }
         });
+    }
+
+
+    fn refresh_config_project(&mut self) {
+        self.config_project.files.clear();
+        self.selected_config = None;
+        self.config_text.clear();
+        self.config_dirty = false;
+
+        let Some(mp) = self.modpack.as_ref() else { return; };
+
+        let mut roots: Vec<(PathBuf, String, String)> = Vec::new(); // (root, source, world)
+        if let Some(cfg) = &mp.config {
+            roots.push((cfg.clone(), "config".to_string(), String::new()));
+        }
+        let defaultconfigs = mp.minecraft.join("defaultconfigs");
+        if defaultconfigs.is_dir() {
+            roots.push((defaultconfigs, "defaultconfigs".to_string(), String::new()));
+        }
+        // world/serverconfig in saves/*/serverconfig
+        let saves = mp.minecraft.join("saves");
+        if saves.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&saves) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if !p.is_dir() { continue; }
+                    let sc = p.join("serverconfig");
+                    if sc.is_dir() {
+                        let world = p.file_name().and_then(|s| s.to_str()).unwrap_or("world").to_string();
+                        roots.push((sc, "world-serverconfig".to_string(), world));
+                    }
+                }
+            }
+        }
+
+        let mut seen = std::collections::BTreeSet::new();
+        for (root, source, world) in roots {
+            for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !p.is_file() { continue; }
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                let allowed = matches!(ext.as_str(),
+                    "toml"|"json"|"json5"|"cfg"|"txt"|"yaml"|"yml"|"properties"|"ini"|"conf"|"snbt"|"mcmeta"|"log"|"md"|"js"|"ts"|"xml"|"lang"|"txt"|"nbt"
+                );
+                if !allowed { continue; }
+                let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                let key = format!("{}::{}::{}", source, world, p.display());
+                if !seen.insert(key) { continue; }
+                self.config_project.files.push(ConfigFileEntry {
+                    path: p.to_path_buf(),
+                    rel,
+                    source: source.clone(),
+                    world: world.clone(),
+                });
+            }
+        }
+
+        self.config_project.files.sort_by(|a, b| {
+            a.source.cmp(&b.source)
+                .then(a.world.cmp(&b.world))
+                .then(a.rel.to_lowercase().cmp(&b.rel.to_lowercase()))
+        });
+    }
+
+    fn selected_config_entry(&self) -> Option<&ConfigFileEntry> {
+        let idx = self.selected_config?;
+        self.config_project.files.get(idx)
+    }
+
+    fn load_selected_config(&mut self) {
+        let Some(entry) = self.selected_config_entry().cloned() else { return; };
+        match std::fs::read_to_string(&entry.path) {
+            Ok(mut text) => {
+                const MAX: usize = 800_000;
+                if text.len() > MAX {
+                    let tail = text.split_off(text.len().saturating_sub(MAX));
+                    text = format!("[truncated to last {} bytes]\n{}", MAX, tail);
+                }
+                self.config_text = text;
+                self.config_dirty = false;
+                self.status = format!("Opened config: {} ({})", entry.rel, entry.source);
+            }
+            Err(e) => {
+                self.config_text = format!("Failed to read {}: {e}", entry.path.display());
+                self.config_dirty = false;
+                self.status = format!("Failed to open config: {e}");
+            }
+        }
+    }
+
+    fn save_selected_config(&mut self) {
+        let Some(entry) = self.selected_config_entry().cloned() else { self.status = "No config selected.".into(); return; };
+        match std::fs::write(&entry.path, &self.config_text) {
+            Ok(_) => {
+                self.config_dirty = false;
+                self.status = format!("Saved config: {}", entry.path.display());
+            }
+            Err(e) => self.status = format!("Failed to save config: {e}"),
+        }
+    }
+
+    fn promote_world_config_to_defaultconfigs(&mut self) {
+        let Some(entry) = self.selected_config_entry().cloned() else { self.status = "No config selected.".into(); return; };
+        if entry.source != "world-serverconfig" {
+            self.status = "Promote is only for world serverconfig files.".into();
+            return;
+        }
+        let Some(mp) = self.modpack.as_ref() else { self.status = "No modpack loaded.".into(); return; };
+        let dest = mp.minecraft.join("defaultconfigs").join(&entry.rel);
+        if let Some(parent) = dest.parent() { let _ = std::fs::create_dir_all(parent); }
+        match std::fs::write(&dest, &self.config_text) {
+            Ok(_) => {
+                self.status = format!("Promoted to defaultconfigs: {}", dest.display());
+                self.refresh_config_project();
+            }
+            Err(e) => self.status = format!("Failed to promote config: {e}"),
+        }
+    }
+
+    fn ui_configs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Configs");
+            if ui.button("Refresh").clicked() { self.refresh_config_project(); }
+            if let Some(entry) = self.selected_config_entry().cloned() {
+                if ui.button("Save").clicked() { self.save_selected_config(); }
+                if ui.button("Reload file").clicked() { self.load_selected_config(); }
+                if ui.button("Open file location").clicked() { open_file_location(&entry.path); }
+                if ui.button("Copy path").clicked() { ui.ctx().copy_text(entry.path.display().to_string()); self.status = "Copied config path.".into(); }
+                if entry.source == "world-serverconfig" {
+                    if ui.button("Promote to defaultconfigs").clicked() { self.promote_world_config_to_defaultconfigs(); }
+                }
+                if self.config_dirty { ui.colored_label(egui::Color32::YELLOW, "unsaved changes"); }
+            }
+        });
+        ui.small("Sources: config/ (primary), defaultconfigs/ (new-world defaults), saves/<world>/serverconfig (world-specific). Edit world serverconfig for one world, then Promote to defaultconfigs for future worlds.");
+        ui.separator();
+
+        let mut open_idx: Option<usize> = None;
+        let mut save_now = false;
+        let mut reload_now = false;
+        let mut promote_now = false;
+
+        egui::SidePanel::left("configs_list").resizable(true).default_width(340.0).width_range(180.0..=900.0).show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Mod/search:");
+                ui.text_edit_singleline(&mut self.config_filter);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.config_source_filter, ConfigSourceFilter::All, "All");
+                ui.selectable_value(&mut self.config_source_filter, ConfigSourceFilter::Config, "config/");
+                ui.selectable_value(&mut self.config_source_filter, ConfigSourceFilter::DefaultConfigs, "defaultconfigs/");
+                ui.selectable_value(&mut self.config_source_filter, ConfigSourceFilter::WorldServerConfig, "world serverconfig");
+            });
+            ui.small("Nested like the real folder structure. Search matches across all 3 locations.");
+            ui.separator();
+
+            if self.config_project.files.is_empty() {
+                ui.label(egui::RichText::new("No config files found (load a modpack).").weak());
+            }
+
+            egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
+                let filter = self.config_filter.to_lowercase();
+                // source/world -> nested folder tree
+                let mut source_groups: std::collections::BTreeMap<String, ConfigTreeNode> = std::collections::BTreeMap::new();
+                for (i, f) in self.config_project.files.iter().enumerate() {
+                    let source_ok = match self.config_source_filter {
+                        ConfigSourceFilter::All => true,
+                        ConfigSourceFilter::Config => f.source == "config",
+                        ConfigSourceFilter::DefaultConfigs => f.source == "defaultconfigs",
+                        ConfigSourceFilter::WorldServerConfig => f.source == "world-serverconfig",
+                    };
+                    if !source_ok { continue; }
+                    let hay = format!("{} {} {} {}", f.source, f.world, f.rel, f.path.display()).to_lowercase();
+                    if !filter.is_empty() && !hay.contains(&filter) { continue; }
+
+                    let source_group = if f.world.is_empty() { f.source.clone() } else { format!("{} / {}", f.source, f.world) };
+                    let root = source_groups.entry(source_group).or_default();
+                    let parts: Vec<&str> = f.rel.split('/').filter(|p| !p.is_empty()).collect();
+                    insert_config_tree_path(root, &parts, i);
+                }
+
+                let selected = self.selected_config;
+                let dirty = self.config_dirty;
+                let filter_active = !filter.is_empty();
+
+                for (source_group, tree) in &source_groups {
+                    let total = count_config_tree_files(tree);
+                    let source_header = format!("📁 {} ({})", source_group, total);
+                    egui::CollapsingHeader::new(egui::RichText::new(source_header).monospace().strong())
+                        .id_salt(("cfg_src", source_group.as_str()))
+                        .default_open(source_group.starts_with("config") || filter_active)
+                        .show(ui, |ui| {
+                            render_config_tree_ui(ui, tree, selected, dirty, &mut open_idx, filter_active, 1, source_group);
+                        });
+                }
+            });
+        });
+
+        if let Some(i) = open_idx {
+            if self.selected_config != Some(i) {
+                if self.config_dirty {
+                    self.status = "Unsaved config changes. Save before switching files.".into();
+                } else {
+                    self.selected_config = Some(i);
+                    self.load_selected_config();
+                }
+            }
+        }
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            let Some(entry) = self.selected_config_entry().cloned() else {
+                ui.label("Select a config file to edit.");
+                ui.small("Tip: use Mod/search to find a mod across config/, defaultconfigs/, and world serverconfig.");
+                return;
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(format!("{}  ({})", entry.rel, entry.source)).strong().monospace());
+                if !entry.world.is_empty() { ui.label(egui::RichText::new(format!("world: {}", entry.world)).weak()); }
+                if self.config_dirty { ui.colored_label(egui::Color32::YELLOW, "unsaved"); }
+                ui.separator();
+                if ui.button("Save").clicked() { save_now = true; }
+                if ui.button("Reload").clicked() { reload_now = true; }
+                if ui.button("Open file location").clicked() { open_file_location(&entry.path); }
+                if entry.source == "world-serverconfig" {
+                    if ui.button("Promote to defaultconfigs").clicked() { promote_now = true; }
+                }
+            });
+            ui.small(entry.path.display().to_string());
+            ui.separator();
+
+            let ext = entry.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            let syntax = match ext.as_str() {
+                "json" | "json5" | "mcmeta" => crate::code_editor::Syntax::shell(),
+                "toml" => crate::code_editor::Syntax::shell(),
+                "yml" | "yaml" => crate::code_editor::Syntax::shell(),
+                "js" | "ts" => crate::code_editor::Syntax::javascript(),
+                _ => crate::code_editor::Syntax::shell(),
+            };
+
+            let avail_h = ui.available_height().max(260.0);
+            let rows = ((avail_h - 20.0) / 18.0).floor().clamp(16.0, 800.0) as usize;
+            let mut editor = crate::code_editor::CodeEditor::default()
+                .id_source("config_code_editor")
+                .with_rows(rows)
+                .with_fontsize(13.0)
+                .with_theme(crate::code_editor::ColorTheme::AYU_DARK)
+                .with_syntax(syntax)
+                .with_numlines(true)
+                .vscroll(true);
+            editor = editor.desired_width(f32::INFINITY);
+            editor = editor.desired_height(avail_h - 8.0);
+            let out = editor.show(ui, &mut self.config_text);
+            if out.response.changed() {
+                self.config_dirty = true;
+            }
+        });
+
+        if save_now { self.save_selected_config(); }
+        if reload_now { self.load_selected_config(); }
+        if promote_now { self.promote_world_config_to_defaultconfigs(); }
     }
 
     fn ui_kubejs(&mut self, ui: &mut egui::Ui) {
@@ -1921,6 +2902,22 @@ impl PackBenchApp {
                 ui.selectable_value(&mut self.script_kind_filter, Some(ScriptKind::Asset), "assets");
             });
             ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Expand all").clicked() {
+                    self.app_state.kube_tree_expanded = Some(true);
+                    let _ = self.app_state.save();
+                }
+                if ui.small_button("Collapse all").clicked() {
+                    self.app_state.kube_tree_expanded = Some(false);
+                    let _ = self.app_state.save();
+                }
+                if ui.small_button("Reset").clicked() {
+                    self.app_state.kube_tree_expanded = None;
+                    let _ = self.app_state.save();
+                }
+                let state = match self.app_state.kube_tree_expanded { Some(true) => "expanded", Some(false) => "collapsed", None => "default" };
+                ui.small(egui::RichText::new(format!("tree: {}", state)).weak());
+            });
             ui.label("New file:");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.new_script_name);
@@ -1966,18 +2963,28 @@ impl PackBenchApp {
                 }
                 for (group, items) in groups {
                     let header = format!("📁 {} ({})", group, items.len());
-                    egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
-                        .default_open(!filter.is_empty() || group.starts_with("server_scripts") || group.starts_with("startup_scripts") || group.starts_with("data"))
-                        .show(ui, |ui| {
-                            for (i, label) in items {
-                                let selected = self.selected_script == Some(i);
-                                let icon = if label.ends_with(".js") { "js" } else if label.ends_with(".json") { "{}" } else { "•" };
-                                let text = format!("{} {}", icon, label);
-                                if ui.selectable_label(selected, egui::RichText::new(text).monospace()).clicked() {
-                                    open_script = Some(i);
-                                }
+                    let default_open = !filter.is_empty() || group.starts_with("server_scripts") || group.starts_with("startup_scripts") || group.starts_with("data");
+                    let mut ch = egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
+                        .id_salt(("kube_tree", group.as_str()))
+                        .default_open(default_open);
+                    if let Some(force) = self.app_state.kube_tree_expanded {
+                        ch = ch.open(Some(force));
+                    }
+                    ch.show(ui, |ui| {
+                        for (i, label) in items {
+                            let selected = self.selected_script == Some(i);
+                            let icon = config_file_icon(&label);
+                            let text = format!("{} {}", icon, label);
+                            let rich = if selected {
+                                egui::RichText::new(text).monospace().strong().color(egui::Color32::from_rgb(140, 220, 180))
+                            } else {
+                                egui::RichText::new(text).monospace()
+                            };
+                            if ui.selectable_label(selected, rich).clicked() {
+                                open_script = Some(i);
                             }
-                        });
+                        }
+                    });
                 }
             });
         });
