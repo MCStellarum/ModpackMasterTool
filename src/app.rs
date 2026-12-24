@@ -15,6 +15,31 @@ fn url_encode_query(s: &str) -> String {
     out
 }
 
+fn load_icon_rgba(bytes: &[u8]) -> egui::ColorImage {
+    let img = image::load_from_memory(bytes).unwrap_or_else(|_| image::DynamicImage::ImageRgba8(image::RgbaImage::new(1, 1))).to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let pixels = img.into_raw();
+    egui::ColorImage::from_rgba_unmultiplied(size, &pixels)
+}
+
+fn ui_instance_icon(ui: &mut egui::Ui, icon_path: Option<&str>, size: f32) {
+    let rect_size = egui::vec2(size, size);
+    if let Some(path) = icon_path {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            if let Ok(bytes) = std::fs::read(&p) {
+                let key = format!("inst_icon:{}", path);
+                let tex = ui.ctx().load_texture(key, load_icon_rgba(&bytes), egui::TextureOptions::LINEAR);
+                ui.add(egui::Image::new(&tex).fit_to_exact_size(rect_size).corner_radius(4.0));
+                return;
+            }
+        }
+    }
+    let (rect, _) = ui.allocate_exact_size(rect_size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, egui::Color32::from_rgb(55, 60, 72));
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "📦", egui::FontId::proportional(size * 0.55), egui::Color32::from_rgb(210, 215, 225));
+}
+
 fn open_file_location(path: &Path) {
     if path.as_os_str().is_empty() {
         return;
@@ -121,6 +146,340 @@ struct KubeDiag {
     message: String,
 }
 
+fn comment_prefix_for_path(path: Option<&Path>) -> &'static str {
+    let ext = path.and_then(|p| p.extension()).and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "js" | "ts" | "mjs" | "cjs" | "jsx" | "tsx" | "java" | "json5" => "//",
+        "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh" | "properties" | "cfg" | "conf" | "ini" | "txt" => "#",
+        "json" | "mcmeta" => "//", // json has no comments, but best-effort for local editing
+        _ => "//",
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(s.len())
+}
+
+fn toggle_line_comments(text: &str, sel_start_char: usize, sel_end_char: usize, prefix: &str) -> (String, usize, usize) {
+    let start_b = char_to_byte_idx(text, sel_start_char.min(text.chars().count()));
+    let end_b = char_to_byte_idx(text, sel_end_char.min(text.chars().count()));
+    let (start_b, end_b) = if start_b <= end_b { (start_b, end_b) } else { (end_b, start_b) };
+
+    // expand to full lines
+    let line_start = text[..start_b].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut line_end = text[end_b..].find('\n').map(|i| end_b + i).unwrap_or(text.len());
+    // if selection ends exactly at line start (and not empty), don't include next line
+    if sel_start_char != sel_end_char && end_b == line_start && line_start > 0 {
+        line_end = line_start.saturating_sub(1);
+    }
+    let block = &text[line_start..line_end];
+    let lines: Vec<&str> = block.split('\n').collect();
+
+    let prefix_sp = format!("{} ", prefix);
+    let all_commented = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| l.trim_start().starts_with(prefix));
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for l in &lines {
+        if l.trim().is_empty() {
+            out_lines.push((*l).to_string());
+            continue;
+        }
+        if all_commented {
+            // uncomment
+            if let Some(pos) = l.find(&prefix_sp) {
+                let mut nl = String::new();
+                nl.push_str(&l[..pos]);
+                nl.push_str(&l[pos + prefix_sp.len()..]);
+                out_lines.push(nl);
+            } else if let Some(pos) = l.find(prefix) {
+                let mut nl = String::new();
+                nl.push_str(&l[..pos]);
+                nl.push_str(&l[pos + prefix.len()..]);
+                out_lines.push(nl);
+            } else {
+                out_lines.push((*l).to_string());
+            }
+        } else {
+            // comment: insert after leading whitespace
+            let indent = l.chars().take_while(|c| c.is_whitespace()).collect::<String>();
+            let rest = &l[indent.len()..];
+            out_lines.push(format!("{}{} {}", indent, prefix, rest));
+        }
+    }
+    let new_block = out_lines.join("\n");
+    let mut new_text = String::new();
+    new_text.push_str(&text[..line_start]);
+    new_text.push_str(&new_block);
+    new_text.push_str(&text[line_end..]);
+
+    // keep selection roughly covering the affected block
+    let new_start = line_start;
+    let new_end = line_start + new_block.len();
+    let new_start_char = text[..new_start].chars().count();
+    // recompute against new_text for safety
+    let new_end_char = new_text[..new_end.min(new_text.len())].chars().count();
+    (new_text, new_start_char, new_end_char)
+}
+
+fn indent_lines(text: &str, sel_start_char: usize, sel_end_char: usize, outdent: bool) -> (String, usize, usize) {
+    let start_b = char_to_byte_idx(text, sel_start_char.min(text.chars().count()));
+    let end_b = char_to_byte_idx(text, sel_end_char.min(text.chars().count()));
+    let (start_b, end_b) = if start_b <= end_b { (start_b, end_b) } else { (end_b, start_b) };
+    let line_start = text[..start_b].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[end_b..].find('\n').map(|i| end_b + i).unwrap_or(text.len());
+    let block = &text[line_start..line_end];
+    let lines: Vec<&str> = block.split('\n').collect();
+    let mut out_lines: Vec<String> = Vec::new();
+    for l in &lines {
+        if outdent {
+            if let Some(rest) = l.strip_prefix("    ") {
+                out_lines.push(rest.to_string());
+            } else if let Some(rest) = l.strip_prefix('\t') {
+                out_lines.push(rest.to_string());
+            } else if let Some(rest) = l.strip_prefix("  ") {
+                out_lines.push(rest.to_string());
+            } else {
+                out_lines.push((*l).to_string());
+            }
+        } else {
+            if l.is_empty() { out_lines.push("    ".to_string()); }
+            else { out_lines.push(format!("    {}", l)); }
+        }
+    }
+    let new_block = out_lines.join("\n");
+    let mut new_text = String::new();
+    new_text.push_str(&text[..line_start]);
+    new_text.push_str(&new_block);
+    new_text.push_str(&text[line_end..]);
+    let new_start_char = new_text[..line_start].chars().count();
+    let new_end_char = new_text[..(line_start + new_block.len()).min(new_text.len())].chars().count();
+    (new_text, new_start_char, new_end_char)
+}
+
+fn duplicate_line_or_selection(text: &str, sel_start_char: usize, sel_end_char: usize) -> (String, usize, usize) {
+    let (s, e) = if sel_start_char <= sel_end_char { (sel_start_char, sel_end_char) } else { (sel_end_char, sel_start_char) };
+    if s != e {
+        let sb = char_to_byte_idx(text, s.min(text.chars().count()));
+        let eb = char_to_byte_idx(text, e.min(text.chars().count()));
+        let selected = text[sb..eb].to_string();
+        let mut new_text = String::new();
+        new_text.push_str(&text[..eb]);
+        new_text.push_str(&selected);
+        new_text.push_str(&text[eb..]);
+        let ns = e;
+        let ne = e + selected.chars().count();
+        return (new_text, ns, ne);
+    }
+    let cur_b = char_to_byte_idx(text, s.min(text.chars().count()));
+    let line_start = text[..cur_b].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[cur_b..].find('\n').map(|i| cur_b + i).unwrap_or(text.len());
+    let line = text[line_start..line_end].to_string();
+    let mut new_text = String::new();
+    new_text.push_str(&text[..line_end]);
+    new_text.push('\n');
+    new_text.push_str(&line);
+    new_text.push_str(&text[line_end..]);
+    let offset = 1 + line.chars().count();
+    (new_text, s + offset, s + offset)
+}
+
+fn delete_selected_lines(text: &str, sel_start_char: usize, sel_end_char: usize) -> (String, usize, usize) {
+    let (s, e) = if sel_start_char <= sel_end_char { (sel_start_char, sel_end_char) } else { (sel_end_char, sel_start_char) };
+    let sb = char_to_byte_idx(text, s.min(text.chars().count()));
+    let eb = char_to_byte_idx(text, e.min(text.chars().count()));
+    let line_start = text[..sb].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut line_end = text[eb..].find('\n').map(|i| eb + i + 1).unwrap_or(text.len()); // include trailing newline when possible
+    if line_end > text.len() { line_end = text.len(); }
+    // if deleting last line without trailing newline, also remove preceding newline
+    let mut del_start = line_start;
+    let del_end = line_end;
+    if del_end == text.len() && del_start > 0 && text.as_bytes().get(del_start - 1) == Some(&b'\n') && !text[line_start..del_end].ends_with('\n') {
+        del_start -= 1;
+    }
+    let mut new_text = String::new();
+    new_text.push_str(&text[..del_start]);
+    new_text.push_str(&text[del_end..]);
+    let new_cursor = new_text[..del_start.min(new_text.len())].chars().count();
+    (new_text, new_cursor, new_cursor)
+}
+
+fn move_lines(text: &str, sel_start_char: usize, sel_end_char: usize, up: bool) -> (String, usize, usize) {
+    let (s, e) = if sel_start_char <= sel_end_char { (sel_start_char, sel_end_char) } else { (sel_end_char, sel_start_char) };
+    let sb = char_to_byte_idx(text, s.min(text.chars().count()));
+    let eb = char_to_byte_idx(text, e.min(text.chars().count()));
+    let line_start = text[..sb].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[eb..].find('\n').map(|i| eb + i).unwrap_or(text.len());
+    let block = text[line_start..line_end].to_string();
+    if up {
+        if line_start == 0 { return (text.to_string(), s, e); }
+        let prev_start = text[..line_start - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prev = text[prev_start..line_start - 1].to_string();
+        let mut new_text = String::new();
+        new_text.push_str(&text[..prev_start]);
+        new_text.push_str(&block);
+        new_text.push('\n');
+        new_text.push_str(&prev);
+        new_text.push_str(&text[line_end..]);
+        let delta = prev.chars().count() + 1;
+        return (new_text, s.saturating_sub(delta), e.saturating_sub(delta));
+    } else {
+        if line_end >= text.len() { return (text.to_string(), s, e); }
+        let next_end = text[line_end + 1..].find('\n').map(|i| line_end + 1 + i).unwrap_or(text.len());
+        let next = text[line_end + 1..next_end].to_string();
+        let mut new_text = String::new();
+        new_text.push_str(&text[..line_start]);
+        new_text.push_str(&next);
+        new_text.push('\n');
+        new_text.push_str(&block);
+        new_text.push_str(&text[next_end..]);
+        let delta = next.chars().count() + 1;
+        return (new_text, s + delta, e + delta);
+    }
+}
+
+fn select_current_line(text: &str, cursor_char: usize) -> (usize, usize) {
+    let cur_b = char_to_byte_idx(text, cursor_char.min(text.chars().count()));
+    let line_start = text[..cur_b].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[cur_b..].find('\n').map(|i| cur_b + i).unwrap_or(text.len());
+    (text[..line_start].chars().count(), text[..line_end].chars().count())
+}
+
+fn keybind_pressed(ui: &egui::Ui, spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() { return false; }
+    // Allow alternatives separated by '|', e.g. "Ctrl+Y|Ctrl+Shift+Z"
+    for alt_spec in spec.split('|').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut alt = false;
+        let mut key_name: Option<String> = None;
+        for part in alt_spec.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let p = part.to_ascii_lowercase();
+            match p.as_str() {
+                "ctrl" | "control" | "cmd" | "command" | "meta" => ctrl = true,
+                "shift" => shift = true,
+                "alt" | "option" => alt = true,
+                _ => key_name = Some(p),
+            }
+        }
+        let Some(key_name) = key_name else { continue; };
+        let key = match key_name.as_str() {
+            "a" => egui::Key::A, "b" => egui::Key::B, "c" => egui::Key::C, "d" => egui::Key::D, "e" => egui::Key::E,
+            "f" => egui::Key::F, "g" => egui::Key::G, "h" => egui::Key::H, "i" => egui::Key::I, "j" => egui::Key::J,
+            "k" => egui::Key::K, "l" => egui::Key::L, "m" => egui::Key::M, "n" => egui::Key::N, "o" => egui::Key::O,
+            "p" => egui::Key::P, "q" => egui::Key::Q, "r" => egui::Key::R, "s" => egui::Key::S, "t" => egui::Key::T,
+            "u" => egui::Key::U, "v" => egui::Key::V, "w" => egui::Key::W, "x" => egui::Key::X, "y" => egui::Key::Y,
+            "z" => egui::Key::Z,
+            "0" => egui::Key::Num0, "1" => egui::Key::Num1, "2" => egui::Key::Num2, "3" => egui::Key::Num3, "4" => egui::Key::Num4,
+            "5" => egui::Key::Num5, "6" => egui::Key::Num6, "7" => egui::Key::Num7, "8" => egui::Key::Num8, "9" => egui::Key::Num9,
+            "tab" => egui::Key::Tab,
+            "enter" | "return" => egui::Key::Enter,
+            "backspace" => egui::Key::Backspace,
+            "delete" | "del" => egui::Key::Delete,
+            "up" | "arrowup" => egui::Key::ArrowUp,
+            "down" | "arrowdown" => egui::Key::ArrowDown,
+            "left" | "arrowleft" => egui::Key::ArrowLeft,
+            "right" | "arrowright" => egui::Key::ArrowRight,
+            "home" => egui::Key::Home,
+            "end" => egui::Key::End,
+            "pageup" => egui::Key::PageUp,
+            "pagedown" => egui::Key::PageDown,
+            "space" => egui::Key::Space,
+            "/" | "slash" => egui::Key::Slash,
+            "[" | "openbracket" => egui::Key::OpenBracket,
+            "]" | "closebracket" => egui::Key::CloseBracket,
+            "\\" | "backslash" => egui::Key::Backslash,
+            "-" | "minus" => egui::Key::Minus,
+            "=" | "equals" => egui::Key::Equals,
+            _ => continue,
+        };
+        let pressed = ui.input(|i| i.modifiers.command == ctrl && i.modifiers.shift == shift && i.modifiers.alt == alt && i.key_pressed(key));
+        if pressed { return true; }
+    }
+    false
+}
+
+fn extract_stage_number(s: &str) -> Option<i32> {
+    // matches stage_3, age_7, _3.png etc.
+    let lower = s.to_lowercase();
+    for key in ["stage_", "age_", "level_"] {
+        if let Some(pos) = lower.rfind(key) {
+            let tail = &lower[pos + key.len()..];
+            let num: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = num.parse::<i32>() { return Some(n); }
+        }
+    }
+    None
+}
+
+fn pick_best_item_texture(paths: &[PathBuf], id: &str) -> Option<PathBuf> {
+    if paths.is_empty() { return None; }
+    let mut best: Option<(i32, usize)> = None; // (score, idx)
+    for (i, p) in paths.iter().enumerate() {
+        let s = p.to_string_lossy().to_lowercase();
+        let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        let mut score = 0i32;
+        if let Some(stage) = extract_stage_number(&s).or_else(|| extract_stage_number(&name)) {
+            score += 200 + stage.min(100); // prefer final stage
+        }
+        // front face preference
+        if name.contains("front") || s.contains("/front") { score += 50; }
+        if name.contains("side") || name.contains("_side") { score -= 15; }
+        if name.contains("top") || name.contains("_top") { score -= 15; }
+        if name.contains("bottom") || name.contains("_bottom") { score -= 15; }
+        if name.contains("back") || name.contains("_back") { score -= 10; }
+        if name.contains("particle") { score -= 30; }
+        if name.contains("overlay") { score -= 20; }
+        if name.contains("inventory") { score += 10; }
+        // prefer item texture over generic block texture if ambiguous
+        if s.contains("/textures/item/") || s.contains("/textures/items/") { score += 5; }
+        if s.contains("/textures/block/") || s.contains("/textures/blocks/") { score += 3; }
+        // avoid animated/mcmeta companion weirdness not applicable here (png only)
+        if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+            best = Some((score, i));
+        }
+    }
+    best.map(|(_, i)| paths[i].clone())
+}
+
+fn draw_missing_mc_texture(painter: &egui::Painter, rect: egui::Rect) {
+    let magenta = egui::Color32::from_rgb(248, 0, 248);
+    let black = egui::Color32::from_rgb(0, 0, 0);
+    let cols = 2;
+    let rows = 2;
+    let w = rect.width() / cols as f32;
+    let h = rect.height() / rows as f32;
+    for y in 0..rows {
+        for x in 0..cols {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + x as f32 * w, rect.top() + y as f32 * h),
+                egui::vec2(w, h),
+            );
+            let c = if (x + y) % 2 == 0 { magenta } else { black };
+            painter.rect_filled(r, 0.0, c);
+        }
+    }
+    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 40, 40)), egui::StrokeKind::Inside);
+}
+
+fn stage_base_id(id: &str) -> (String, Option<i32>) {
+    let lower = id.to_lowercase();
+    for key in ["_stage_", "_age_", "_level_"] {
+        if let Some(pos) = lower.rfind(key) {
+            let (base, rest) = lower.split_at(pos);
+            let num_part = &rest[key.len()..];
+            let num: String = num_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !num.is_empty() {
+                if let Ok(n) = num.parse::<i32>() {
+                    // preserve original namespace/path casing? use lower base for grouping
+                    return (base.to_string(), Some(n));
+                }
+            }
+        }
+    }
+    (lower, None)
+}
+
 fn analyze_kube_script(text: &str) -> Vec<KubeDiag> {
     let mut diags = Vec::new();
     let mut stack: Vec<(char, usize)> = Vec::new();
@@ -163,15 +522,19 @@ fn analyze_kube_script(text: &str) -> Vec<KubeDiag> {
         diags.push(KubeDiag { line: l, level: "error", message: format!("Unclosed '{}'", ch) });
     }
     let lower = text.to_lowercase();
-    if !lower.contains("serverevents.recipes") && !lower.contains("serverevents.") && !lower.contains("startupjs") && !lower.contains("clientevents.") && !lower.contains("itemevents.") && !lower.contains("blockevents.") {
+    let has_event_wrapper = lower.contains("serverevents.")
+        || lower.contains("clientevents.")
+        || lower.contains("startupjs")
+        || lower.contains("startup_events")
+        || lower.contains("itemevents.")
+        || lower.contains("blockevents.")
+        || lower.contains("levelevents.")
+        || lower.contains("worldevents.")
+        || lower.contains("networkevents.")
+        || lower.contains("entityevents.");
+    if !has_event_wrapper {
         if lower.contains("event.shaped") || lower.contains("event.shapeless") || lower.contains("event.smelting") {
             diags.push(KubeDiag { line: 1, level: "warn", message: "Recipe calls found but no ServerEvents.recipes(...) wrapper detected".into() });
-        }
-    }
-    for (i, raw) in text.lines().enumerate() {
-        let t = raw.trim();
-        if t.starts_with("event.") {
-            diags.push(KubeDiag { line: i + 1, level: "warn", message: "Found 'event.' at top level; did you mean inside a ServerEvents callback?".into() });
         }
     }
     if diags.is_empty() {
@@ -418,6 +781,10 @@ pub struct PackBenchApp {
     selected_mod_namespace: Option<String>,
     item_filter: String,
     group_by_namespace: bool,
+    item_grid_scale: f32,
+    items_cache_key: String,
+    items_cache: Vec<(String, String, String)>,
+    selected_item_popup: Option<String>,
     mod_scan_db: Option<ModCacheDb>,
     mod_scan_status: String,
     db_rows: Vec<crate::modpack::db::CachedScanRow>,
@@ -458,6 +825,8 @@ pub struct PackBenchApp {
     icon_loading_done: usize,
     is_loading_modpack: bool,
     selected_quest_image: Option<usize>,
+    sidebar_hover_active: bool,
+    sidebar_anim: f32,
 
     // Pack tools (FancyMenu / Discord RPC / BisectHosting)
     pack_tool_status: String,
@@ -481,6 +850,15 @@ pub struct PackBenchApp {
     config_dirty: bool,
     config_filter: String,
     config_source_filter: ConfigSourceFilter,
+
+    // Tree context menus
+    config_tree_menu: FsTreeMenuState,
+    kube_tree_menu: FsTreeMenuState,
+    config_tree_bulk_action: Option<bool>,
+    config_tree_branch_action: Option<(String, bool)>,
+    kube_tree_bulk_action: Option<bool>,
+    kube_tree_branch_action: Option<(String, bool)>,
+    pending_delete_path: Option<PathBuf>,
 }
 
 
@@ -501,6 +879,7 @@ use walkdir::WalkDir;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConfigFileEntry {
     path: PathBuf,
+    root: PathBuf, // source root (config dir / defaultconfigs dir / world serverconfig dir)
     rel: String,   // relative to source root
     source: String, // config / defaultconfigs / world-serverconfig
     world: String,  // save/world name for world-serverconfig, else empty
@@ -583,21 +962,123 @@ impl UiVisibility {
         }
     }
 }
+#[derive(Debug, Clone)]
+enum FsTreeAction {
+    OpenFile(usize),
+    OpenInEditor(PathBuf),
+    Reveal(PathBuf),
+    Rename(PathBuf),
+    Delete(PathBuf),
+    NewFile { dir: PathBuf, is_config: bool },
+    NewFolder(PathBuf),
+    CopyPath(PathBuf),
+    ExpandBranch(String),
+    CollapseBranch(String),
+}
+
+#[derive(Debug, Clone)]
+struct FsTreeMenuState {
+    rename_path: Option<PathBuf>,
+    rename_text: String,
+    new_item_dir: Option<PathBuf>,
+    new_item_name: String,
+    new_item_is_folder: bool,
+    new_item_is_config: bool, // config vs kubejs default extension
+}
+
+impl Default for FsTreeMenuState {
+    fn default() -> Self {
+        Self {
+            rename_path: None,
+            rename_text: String::new(),
+            new_item_dir: None,
+            new_item_name: String::new(),
+            new_item_is_folder: false,
+            new_item_is_config: false,
+        }
+    }
+}
+
+fn open_in_external_editor(command_template: &str, path: &Path) -> Result<(), String> {
+    let cmd = command_template.trim();
+    if cmd.is_empty() {
+        return Err("No external editor command set. Configure it in Settings > Editor.".into());
+    }
+    let path_s = path.display().to_string();
+    let full = if cmd.contains("{path}") {
+        cmd.replace("{path}", &path_s)
+    } else {
+        format!("{} {}", cmd, shell_quote_path(&path_s))
+    };
+    #[cfg(target_os = "windows")]
+    let mut c = { let mut x = std::process::Command::new("cmd"); x.args(["/C", &full]); x };
+    #[cfg(not(target_os = "windows"))]
+    let mut c = { let mut x = std::process::Command::new("sh"); x.args(["-lc", &full]); x };
+    c.spawn().map(|_| ()).map_err(|e| format!("Failed to launch editor: {e}"))
+}
+
+fn shell_quote_path(s: &str) -> String {
+    if cfg!(target_os = "windows") {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn copy_to_clipboard_text(ctx: &egui::Context, text: &str) {
+    ctx.copy_text(text.to_string());
+}
+
 #[derive(Default, Clone)]
 struct ConfigTreeNode {
     children: std::collections::BTreeMap<String, ConfigTreeNode>,
     file_idx: Option<usize>,
+    dir_path: Option<PathBuf>, // for folder context actions
 }
 
-fn insert_config_tree_path(node: &mut ConfigTreeNode, parts: &[&str], file_idx: usize) {
+#[derive(Default, Clone)]
+struct KubeTreeNode {
+    children: std::collections::BTreeMap<String, KubeTreeNode>,
+    file_idx: Option<usize>,
+    dir_path: Option<PathBuf>,
+}
+
+fn insert_kube_tree_path(node: &mut KubeTreeNode, parts: &[&str], file_idx: usize, dir_path: &Path) {
     if parts.is_empty() { return; }
     if parts.len() == 1 {
         let entry = node.children.entry(parts[0].to_string()).or_default();
         entry.file_idx = Some(file_idx);
         return;
     }
-    let entry = node.children.entry(parts[0].to_string()).or_default();
-    insert_config_tree_path(entry, &parts[1..], file_idx);
+    let first = parts[0].to_string();
+    let entry = node.children.entry(first.clone()).or_default();
+    let next_dir = dir_path.join(&first);
+    if entry.dir_path.is_none() { entry.dir_path = Some(next_dir.clone()); }
+    insert_kube_tree_path(entry, &parts[1..], file_idx, &next_dir);
+}
+
+fn ensure_kube_dir_path(node: &mut KubeTreeNode, parts: &[&str], dir_path: &Path) {
+    if parts.is_empty() { return; }
+    let first = parts[0].to_string();
+    let entry = node.children.entry(first.clone()).or_default();
+    let next_dir = dir_path.join(&first);
+    if entry.dir_path.is_none() { entry.dir_path = Some(next_dir.clone()); }
+    ensure_kube_dir_path(entry, &parts[1..], &next_dir);
+}
+
+fn insert_config_tree_path(node: &mut ConfigTreeNode, parts: &[&str], file_idx: usize, dir_path: &Path) {
+    if parts.is_empty() { return; }
+    if parts.len() == 1 {
+        let entry = node.children.entry(parts[0].to_string()).or_default();
+        entry.file_idx = Some(file_idx);
+        return;
+    }
+    let first = parts[0].to_string();
+    let entry = node.children.entry(first.clone()).or_default();
+    if entry.dir_path.is_none() {
+        entry.dir_path = Some(dir_path.join(&first));
+    }
+    insert_config_tree_path(entry, &parts[1..], file_idx, &dir_path.join(&first));
 }
 
 fn count_config_tree_files(node: &ConfigTreeNode) -> usize {
@@ -628,12 +1109,17 @@ fn config_file_icon(name: &str) -> &'static str {
 fn render_config_tree_ui(
     ui: &mut egui::Ui,
     node: &ConfigTreeNode,
+    files: &[ConfigFileEntry],
     selected: Option<usize>,
     dirty: bool,
     open_idx: &mut Option<usize>,
     filter_active: bool,
     depth: usize,
     parent_id: &str,
+    bulk_action: Option<bool>,
+    branch_action: &Option<(String, bool)>,
+    actions: &mut Vec<FsTreeAction>,
+    menu_state: &mut FsTreeMenuState,
 ) {
     let mut dirs: Vec<(&String, &ConfigTreeNode)> = node.children.iter().collect();
     dirs.sort_by(|a, b| {
@@ -644,14 +1130,69 @@ fn render_config_tree_ui(
 
     for (name, child) in dirs {
         let is_dir = !child.children.is_empty();
+        let id = format!("{}/{}", parent_id, name);
         if is_dir {
+            let dir_path = child.dir_path.clone().or_else(|| {
+                // derive from any descendant file
+                fn find_file(n: &ConfigTreeNode, files: &[ConfigFileEntry]) -> Option<PathBuf> {
+                    if let Some(i) = n.file_idx { return files.get(i).map(|f| f.path.clone()); }
+                    for c in n.children.values() { if let Some(p) = find_file(c, files) { return Some(p); } }
+                    None
+                }
+                find_file(child, files).and_then(|p| {
+                    // walk up until parent name matches
+                    let mut cur = p.parent().map(|x| x.to_path_buf());
+                    while let Some(c) = cur.clone() {
+                        if c.file_name().and_then(|s| s.to_str()) == Some(name.as_str()) { return Some(c); }
+                        cur = c.parent().map(|x| x.to_path_buf());
+                    }
+                    None
+                })
+            });
+
             let header = format!("📁 {}", name);
-            let id = format!("{}/{}", parent_id, name);
-            egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
+            let default_open = filter_active || depth <= 1;
+            let mut ch = egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
                 .id_salt(("cfg_tree_dir", id.as_str()))
-                .default_open(filter_active || depth <= 1)
-                .show(ui, |ui| {
-                    if let Some(idx) = child.file_idx {
+                .default_open(default_open);
+            if let Some(force) = bulk_action {
+                let cid = ui.make_persistent_id(("cfg_tree_dir", id.as_str()));
+                egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), cid, default_open).set_open(force);
+                ch = ch.open(Some(force));
+            }
+            if let Some((bid, force)) = branch_action {
+                if id == *bid || id.starts_with(&(bid.clone() + "/")) {
+                    let cid = ui.make_persistent_id(("cfg_tree_dir", id.as_str()));
+                    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), cid, default_open).set_open(*force);
+                    ch = ch.open(Some(*force));
+                }
+            }
+            let resp = ch.show(ui, |ui| {
+                // inline rename/create inside this folder
+                if menu_state.rename_path.as_ref() == dir_path.as_ref() && dir_path.is_some() {
+                    let is_new_folder = menu_state.new_item_dir.as_ref() == dir_path.as_ref() && menu_state.new_item_is_folder;
+                    ui.horizontal(|ui| {
+                        ui.label(if is_new_folder { "Name folder:" } else { "Rename folder:" });
+                        let resp = ui.text_edit_singleline(&mut menu_state.rename_text);
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.small_button("Apply").clicked() || enter { actions.push(FsTreeAction::Rename(dir_path.clone().unwrap())); }
+                        if ui.small_button("Cancel").clicked() { menu_state.rename_path = None; menu_state.rename_text.clear(); menu_state.new_item_dir = None; }
+                    });
+                }
+                if menu_state.new_item_dir.as_ref() == dir_path.as_ref() && dir_path.is_some() {
+                    let kind = if menu_state.new_item_is_folder { "folder" } else { "file" };
+                    ui.horizontal(|ui| {
+                        ui.label(format!("New {kind}:"));
+                        ui.text_edit_singleline(&mut menu_state.new_item_name);
+                        if ui.small_button("Create").clicked() {
+                            if let Some(dp) = &dir_path { actions.push(if menu_state.new_item_is_folder { FsTreeAction::NewFolder(dp.clone()) } else { FsTreeAction::NewFile { dir: dp.clone(), is_config: true } }); }
+                        }
+                        if ui.small_button("Cancel").clicked() { menu_state.new_item_dir = None; menu_state.new_item_name.clear(); }
+                    });
+                }
+
+                if let Some(idx) = child.file_idx {
+                    if let Some(f) = files.get(idx) {
                         let is_sel = selected == Some(idx);
                         let is_dirty = is_sel && dirty;
                         let icon = config_file_icon(name);
@@ -662,22 +1203,87 @@ fn render_config_tree_ui(
                         } else {
                             egui::RichText::new(label).monospace()
                         };
-                        if ui.selectable_label(is_sel, rich).clicked() { *open_idx = Some(idx); }
+                        let row = ui.selectable_label(is_sel, rich);
+                        if row.clicked() { *open_idx = Some(idx); }
+                        row.context_menu(|ui| {
+                            if ui.button("Open").clicked() { actions.push(FsTreeAction::OpenFile(idx)); ui.close_menu(); }
+                            if ui.button("Open in external editor").clicked() { actions.push(FsTreeAction::OpenInEditor(f.path.clone())); ui.close_menu(); }
+                            if ui.button("Open file location").clicked() { actions.push(FsTreeAction::Reveal(f.path.clone())); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Rename...").clicked() { menu_state.rename_path = Some(f.path.clone()); menu_state.rename_text = name.to_string(); ui.close_menu(); }
+                            if ui.button("Delete").clicked() { actions.push(FsTreeAction::Delete(f.path.clone())); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Copy path").clicked() { actions.push(FsTreeAction::CopyPath(f.path.clone())); ui.close_menu(); }
+                        });
+                        if menu_state.rename_path.as_ref() == Some(&f.path) {
+                            ui.horizontal(|ui| {
+                                ui.label("Rename:");
+                                let resp = ui.text_edit_singleline(&mut menu_state.rename_text);
+                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let old_name = f.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                let new_name = menu_state.rename_text.trim();
+                                let ext_changed = std::path::Path::new(old_name).extension() != std::path::Path::new(new_name).extension();
+                                if ext_changed {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 190, 120), "Changing extension may break the file.");
+                                }
+                                if ui.small_button("Apply").clicked() || enter { actions.push(FsTreeAction::Rename(f.path.clone())); }
+                                if ui.small_button("Cancel").clicked() { menu_state.rename_path = None; menu_state.rename_text.clear(); }
+                            });
+                        }
                     }
-                    render_config_tree_ui(ui, child, selected, dirty, open_idx, filter_active, depth + 1, &id);
-                });
+                }
+                render_config_tree_ui(ui, child, files, selected, dirty, open_idx, filter_active, depth + 1, &id, bulk_action, branch_action, actions, menu_state);
+            });
+            resp.header_response.context_menu(|ui| {
+                if let Some(dp) = &dir_path {
+                    if ui.button("New file here").clicked() { actions.push(FsTreeAction::NewFile { dir: dp.clone(), is_config: true }); ui.close_menu(); }
+                    if ui.button("New folder here").clicked() { actions.push(FsTreeAction::NewFolder(dp.clone())); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Open folder location").clicked() { actions.push(FsTreeAction::Reveal(dp.clone())); ui.close_menu(); }
+                    if ui.button("Copy folder path").clicked() { actions.push(FsTreeAction::CopyPath(dp.clone())); ui.close_menu(); }
+                }
+                ui.separator();
+                if ui.button("Expand this folder").clicked() { actions.push(FsTreeAction::ExpandBranch(id.clone())); ui.close_menu(); }
+                if ui.button("Collapse this folder").clicked() { actions.push(FsTreeAction::CollapseBranch(id.clone())); ui.close_menu(); }
+                if let Some(dp) = &dir_path {
+                    ui.separator();
+                    if ui.button("Rename folder...").clicked() { menu_state.rename_path = Some(dp.clone()); menu_state.rename_text = name.to_string(); ui.close_menu(); }
+                    if ui.button("Delete folder").clicked() { actions.push(FsTreeAction::Delete(dp.clone())); ui.close_menu(); }
+                }
+            });
         } else if let Some(idx) = child.file_idx {
-            let is_sel = selected == Some(idx);
-            let is_dirty = is_sel && dirty;
-            let icon = config_file_icon(name);
-            let mut label = format!("{} {}", icon, name);
-            if is_dirty { label.push_str(" *"); }
-            let rich = if is_sel {
-                egui::RichText::new(label).monospace().strong().color(egui::Color32::from_rgb(140, 220, 180))
-            } else {
-                egui::RichText::new(label).monospace()
-            };
-            if ui.selectable_label(is_sel, rich).clicked() { *open_idx = Some(idx); }
+            if let Some(f) = files.get(idx) {
+                let is_sel = selected == Some(idx);
+                let is_dirty = is_sel && dirty;
+                let icon = config_file_icon(name);
+                let mut label = format!("{} {}", icon, name);
+                if is_dirty { label.push_str(" *"); }
+                let rich = if is_sel {
+                    egui::RichText::new(label).monospace().strong().color(egui::Color32::from_rgb(140, 220, 180))
+                } else {
+                    egui::RichText::new(label).monospace()
+                };
+                let row = ui.selectable_label(is_sel, rich);
+                if row.clicked() { *open_idx = Some(idx); }
+                row.context_menu(|ui| {
+                    if ui.button("Open").clicked() { actions.push(FsTreeAction::OpenFile(idx)); ui.close_menu(); }
+                    if ui.button("Open in external editor").clicked() { actions.push(FsTreeAction::OpenInEditor(f.path.clone())); ui.close_menu(); }
+                    if ui.button("Open file location").clicked() { actions.push(FsTreeAction::Reveal(f.path.clone())); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Rename...").clicked() { menu_state.rename_path = Some(f.path.clone()); menu_state.rename_text = name.to_string(); ui.close_menu(); }
+                    if ui.button("Delete").clicked() { actions.push(FsTreeAction::Delete(f.path.clone())); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Copy path").clicked() { actions.push(FsTreeAction::CopyPath(f.path.clone())); ui.close_menu(); }
+                });
+                if menu_state.rename_path.as_ref() == Some(&f.path) {
+                    ui.horizontal(|ui| {
+                        ui.label("Rename:");
+                        ui.text_edit_singleline(&mut menu_state.rename_text);
+                        if ui.small_button("Apply").clicked() { actions.push(FsTreeAction::Rename(f.path.clone())); }
+                        if ui.small_button("Cancel").clicked() { menu_state.rename_path = None; menu_state.rename_text.clear(); }
+                    });
+                }
+            }
         }
     }
 }
@@ -751,6 +1357,10 @@ impl PackBenchApp {
             selected_mod_namespace: None,
             item_filter: String::new(),
             group_by_namespace: true,
+            item_grid_scale: 1.0,
+            items_cache_key: String::new(),
+            items_cache: Vec::new(),
+            selected_item_popup: None,
             mod_scan_db: {
                 let p = app_state.mod_db_path.trim().to_string();
                 if p.is_empty() { ModCacheDb::open_default().ok() } else { ModCacheDb::open_path(std::path::PathBuf::from(p)).ok() }
@@ -782,6 +1392,8 @@ impl PackBenchApp {
             lsp_last_change_at: None,
             lsp_last_sent_change_at: None,
             quest_asset_filter: String::new(),
+            sidebar_anim: if app_state.sidebar_expanded { 1.0 } else { 0.0 },
+            sidebar_hover_active: false,
             app_state,
             icon_texture_cache: std::collections::HashMap::new(),
             icon_jobs_queued: std::collections::HashSet::new(),
@@ -811,6 +1423,13 @@ impl PackBenchApp {
             config_dirty: false,
             config_filter: String::new(),
             config_source_filter: ConfigSourceFilter::All,
+            config_tree_menu: FsTreeMenuState::default(),
+            kube_tree_menu: FsTreeMenuState::default(),
+            config_tree_bulk_action: None,
+            config_tree_branch_action: None,
+            kube_tree_bulk_action: None,
+            kube_tree_branch_action: None,
+            pending_delete_path: None,
         };
 
         app.refresh_scanned_instances();
@@ -1405,6 +2024,111 @@ impl PackBenchApp {
         }
     }
 
+    fn tab_icon(tab: Tab) -> &'static str {
+        match tab {
+            Tab::Dashboard => "🏠",
+            Tab::KubeJs => "JS",
+            Tab::Configs => "⚙",
+            Tab::Quests => "📜",
+            Tab::Mods => "MOD", // replaced by texture in sidebar when available
+            Tab::Items => "📦",
+            Tab::PackTools => "🔧",
+            Tab::Database => "🗄",
+            Tab::CrashLogs => "📄",
+            Tab::Settings => "⚙",
+        }
+    }
+
+    fn tab_meta(tab: Tab) -> (&'static str, &'static str) {
+        match tab {
+            Tab::Dashboard => ("🏠", "Dashboard"),
+            Tab::KubeJs => ("JS", "KubeJS"),
+            Tab::Configs => ("⚙", "Configs"),
+            Tab::Quests => ("📜", "Quests"),
+            Tab::Mods => ("M", "Mods"),
+            Tab::Items => ("📦", "Items / Groups"),
+            Tab::PackTools => ("🛠", "Pack Tools"),
+            Tab::Database => ("🗄", "Database"),
+            Tab::CrashLogs => ("📄", "Logs"),
+            Tab::Settings => ("⚙", "Settings"),
+        }
+    }
+
+    fn ui_sidebar(&mut self, ctx: &egui::Context) {
+        let collapsed_width = 52.0_f32;
+        let expanded_width = 176.0_f32;
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+
+        let pointer_x = ctx.input(|i| i.pointer.hover_pos().map(|p| p.x));
+        let hover_popout_enabled = self.app_state.sidebar_hover_popout;
+        let hover_over_small = hover_popout_enabled && pointer_x.map(|x| x >= 0.0 && x < collapsed_width).unwrap_or(false);
+        let hover_over_expanded_area = hover_popout_enabled && pointer_x.map(|x| x >= 0.0 && x < expanded_width).unwrap_or(false);
+        let hover_expand = hover_over_small || (self.sidebar_hover_active && hover_over_expanded_area);
+        self.sidebar_hover_active = hover_expand;
+
+        let target = if self.app_state.sidebar_expanded || hover_expand { 1.0 } else { 0.0 };
+        // Smooth animation
+        let speed = 14.0_f32;
+        let t = self.sidebar_anim;
+        let step = (target - t).clamp(-speed * dt, speed * dt);
+        self.sidebar_anim = (t + step).clamp(0.0, 1.0);
+        if (self.sidebar_anim - target).abs() > 0.01 {
+            ctx.request_repaint();
+        }
+        let anim = self.sidebar_anim;
+        let width = collapsed_width + (expanded_width - collapsed_width) * anim;
+        let show_labels = anim > 0.55 || self.app_state.sidebar_expanded;
+
+        egui::SidePanel::left("main_nav_sidebar")
+            .resizable(false)
+            .exact_width(width)
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(4, 6)))
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
+                    if ui.add(egui::Button::new(if self.app_state.sidebar_expanded { "◀" } else { "▶" }).small().min_size(egui::vec2(24.0, 24.0))).on_hover_text("Pin/unpin sidebar expanded").clicked() {
+                        self.app_state.sidebar_expanded = !self.app_state.sidebar_expanded;
+                        let _ = self.app_state.save();
+                    }
+                    if show_labels {
+                        ui.label(egui::RichText::new("PackBench").strong());
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let tabs = [
+                    Tab::Dashboard,
+                    Tab::KubeJs,
+                    Tab::Configs,
+                    Tab::Quests,
+                    Tab::Mods,
+                    Tab::Items,
+                    Tab::PackTools,
+                    Tab::Database,
+                    Tab::CrashLogs,
+                    Tab::Settings,
+                ];
+
+                for tab in tabs {
+                    let (icon, label) = Self::tab_meta(tab);
+                    let selected = self.tab == tab;
+                    let text = if show_labels { format!("{}  {}", icon, label) } else { icon.to_string() };
+                    let btn = egui::Button::new(egui::RichText::new(text).monospace().size(if show_labels { 14.0 } else { 16.0 }))
+                        .min_size(egui::vec2(width - 8.0, 34.0))
+                        .selected(selected);
+                    let resp = ui.add(btn).on_hover_text(label);
+                    if resp.clicked() {
+                        self.tab = tab;
+                        self.save_current_tab_state();
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+    }
+
     fn kube_push_undo(&mut self, label: impl Into<String>) {
         let snap = self.kube_snapshot(label);
         self.kube_undo.push(snap);
@@ -1471,6 +2195,15 @@ impl PackBenchApp {
             let drop = self.kube_undo.len() - self.kube_history_limit;
             self.kube_undo.drain(0..drop);
         }
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        if self.script_dirty { return true; }
+        if self.open_script_tabs.iter().any(|t| t.dirty) { return true; }
+        if self.config_dirty { return true; }
+        if self.quest_editor_dirty { return true; }
+        if self.sdrp_dirty || self.bhmenu_dirty || self.fancymenu_file_dirty { return true; }
+        false
     }
 
     fn kube_find_next(&mut self) {
@@ -1780,40 +2513,92 @@ impl eframe::App for PackBenchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.poll_icon_results(ctx);
+        self.ui_sidebar(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(egui::RichText::new("PackBench").strong());
                 ui.label(egui::RichText::new("Modpack Workbench").weak());
                 ui.separator();
-                ui.selectable_value(&mut self.tab, Tab::Dashboard, "Dashboard");
-                ui.selectable_value(&mut self.tab, Tab::KubeJs, "KubeJS");
-                ui.selectable_value(&mut self.tab, Tab::Configs, "Configs");
-                ui.selectable_value(&mut self.tab, Tab::Quests, "Quests");
-                ui.selectable_value(&mut self.tab, Tab::Mods, "Mods");
-                ui.selectable_value(&mut self.tab, Tab::Items, "Items / Groups");
-                ui.selectable_value(&mut self.tab, Tab::PackTools, "Pack Tools");
-                ui.selectable_value(&mut self.tab, Tab::Database, "Database");
-                ui.selectable_value(&mut self.tab, Tab::CrashLogs, "Logs");
-                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
-                ui.separator();
                 ui.label("Modpack:");
-                ui.add(egui::TextEdit::singleline(&mut self.modpack_path_input).desired_width(260.0).hint_text("Path to Prism instance or minecraft folder"));
-                if ui.button("Load").clicked() {
-                    let p = PathBuf::from(self.modpack_path_input.trim().trim_matches('"'));
-                    match self.load_modpack(&p) {
-                        Ok(_) => {}
-                        Err(e) => self.status = format!("Failed to load: {e:#}"),
+
+                // Dropdown of known modpacks (saved + scanned) + current
+                let mut options: Vec<(String, String)> = Vec::new(); // (label, path)
+                let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                let mut push_opt = |name: &str, path: &str| {
+                    let p = path.trim().to_string();
+                    if p.is_empty() { return; }
+                    if seen.insert(p.clone()) { options.push((format!("{}  —  {}", name, p), p)); }
+                };
+                for inst in &self.instance_library.saved { push_opt(&inst.name, &inst.path); }
+                for inst in &self.scanned_instances { push_opt(&inst.name, &inst.path); }
+                if !self.modpack_path_input.trim().is_empty() {
+                    let cur = self.modpack_path_input.trim().to_string();
+                    if !seen.contains(&cur) {
+                        let label = self.modpack.as_ref().map(|m| m.name()).unwrap_or_else(|| "Current".to_string());
+                        options.insert(0, (format!("{}  —  {}", label, cur), cur));
                     }
                 }
+
+                let selected_path = self.modpack_path_input.trim().trim_matches('"').to_string();
+                let selected_label = options.iter().find(|(_, p)| p == &selected_path)
+                    .map(|(l, _)| l.clone())
+                    .unwrap_or_else(|| if selected_path.is_empty() { "Select a modpack...".to_string() } else { selected_path.clone() });
+
+                let mut switch_to: Option<String> = None;
+                egui::ComboBox::from_id_salt("modpack_select")
+                    .selected_text(egui::RichText::new(selected_label).monospace())
+                    .width(420.0)
+                    .show_ui(ui, |ui| {
+                        for (label, path) in &options {
+                            let is_sel = path == &selected_path;
+                            if ui.selectable_label(is_sel, label).clicked() {
+                                switch_to = Some(path.clone());
+                            }
+                        }
+                        if options.is_empty() {
+                            ui.label(egui::RichText::new("No saved/scanned modpacks yet. Use Browse... or add folders in Settings.").weak());
+                        }
+                    });
+
+                if ui.button("Refresh list").clicked() {
+                    self.refresh_scanned_instances();
+                    self.status = format!("Found {} instance(s).", self.scanned_instances.len());
+                }
+
+                if let Some(path) = switch_to {
+                    if path != selected_path {
+                        if self.has_unsaved_changes() {
+                            self.status = "Unsaved changes — save before switching modpacks.".into();
+                        } else {
+                            self.modpack_path_input = path.clone();
+                            match self.load_modpack(&PathBuf::from(path)) {
+                                Ok(_) => {}
+                                Err(e) => self.status = format!("Failed to load: {e:#}"),
+                            }
+                        }
+                    }
+                }
+
                 if ui.button("Browse...").clicked() {
-                    self.pick_modpack_folder();
+                    if self.has_unsaved_changes() {
+                        self.status = "Unsaved changes — save before switching modpacks.".into();
+                    } else {
+                        self.pick_modpack_folder();
+                    }
                 }
-                if ui.button("Save").clicked() {
+                if ui.button("Reload").clicked() {
+                    let p = PathBuf::from(self.modpack_path_input.trim().trim_matches('"'));
+                    if p.as_os_str().is_empty() {
+                        self.status = "No modpack selected.".into();
+                    } else {
+                        match self.load_modpack(&p) {
+                            Ok(_) => {}
+                            Err(e) => self.status = format!("Failed to load: {e:#}"),
+                        }
+                    }
+                }
+                if ui.button("Save path").clicked() {
                     self.save_current_as_instance();
-                }
-                if ui.button("Settings").clicked() {
-                    self.tab = Tab::Settings;
-                    self.save_current_tab_state();
                 }
                 ui.separator();
                 let mut resume = self.app_state.resume_last_project;
@@ -1833,6 +2618,57 @@ impl eframe::App for PackBenchApp {
                 }
             });
         });
+
+        if let Some(pending) = self.pending_delete_path.clone() {
+            let mut do_delete = false;
+            let mut cancel = false;
+            egui::Window::new("Confirm delete")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Delete this item?");
+                    ui.add_space(6.0);
+                    ui.monospace(pending.display().to_string());
+                    ui.add_space(8.0);
+                    let is_dir = pending.is_dir();
+                    if is_dir {
+                        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), "This is a folder. All contents will be deleted.");
+                        ui.add_space(6.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { cancel = true; }
+                        let del_btn = egui::Button::new(egui::RichText::new("Delete").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(170, 60, 60));
+                        if ui.add(del_btn).clicked() { do_delete = true; }
+                    });
+                });
+            if cancel { self.pending_delete_path = None; }
+            if do_delete {
+                let path = pending.clone();
+                let ok = if path.is_dir() { std::fs::remove_dir_all(&path).is_ok() } else { std::fs::remove_file(&path).is_ok() };
+                if ok {
+                    self.status = format!("Deleted: {}", path.display());
+                    // config selection cleanup
+                    let was_selected_cfg = self.selected_config.and_then(|i| self.config_project.files.get(i)).map(|f| f.path == path || f.path.starts_with(&path)).unwrap_or(false);
+                    if was_selected_cfg { self.selected_config = None; self.config_text.clear(); self.config_dirty = false; }
+                    // kube selection cleanup
+                    if let Some(sel) = self.selected_script {
+                        if let Some(s) = self.kube_project.as_ref().and_then(|p| p.scripts.get(sel)) {
+                            if s.path == path || s.path.starts_with(&path) {
+                                self.selected_script = None; self.script_text.clear(); self.script_dirty = false;
+                            }
+                        }
+                    }
+                    self.refresh_config_project();
+                    if let Some(root) = self.kube_project.as_ref().map(|p| p.root.clone()) {
+                        self.kube_project = scan_kubejs(&root).ok();
+                    }
+                } else {
+                    self.status = format!("Failed to delete: {}", path.display());
+                }
+                self.pending_delete_path = None;
+            }
+        }
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1896,158 +2732,229 @@ impl PackBenchApp {
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
-        ui.small("App and editor settings. LSP is local (stdio) — no hosted server required.");
+        ui.small("App behavior, editor, LSP, and storage. Changes save automatically where noted.");
         ui.add_space(8.0);
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Behavior").strong());
-            let mut resume = self.app_state.resume_last_project;
-            if ui.checkbox(&mut resume, "Resume last project on launch").changed() {
-                self.app_state.resume_last_project = resume;
-                let _ = self.app_state.save();
-            }
-            let mut remember_tab = self.app_state.remember_last_tab;
-            if ui.checkbox(&mut remember_tab, "Remember last tab on launch (default on)").changed() {
-                self.app_state.remember_last_tab = remember_tab;
-                if remember_tab {
-                    self.app_state.last_tab = serde_json::to_value(self.tab).ok().and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_else(|| "dashboard".to_string());
-                }
-                let _ = self.app_state.save();
-            }
-        });
-
-        ui.add_space(8.0);
-
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Default launcher locations (CurseForge / Prism / MultiMC / Modrinth)").strong());
-            ui.small("Detected common defaults for this OS. Add one, or add all detected folders that exist.");
-            let defaults = instances::default_instance_folders();
-            let mut add_one: Option<String> = None;
-            let mut add_all = false;
-            ui.horizontal(|ui| {
-                if ui.button("Add all detected").clicked() { add_all = true; }
-            });
-            ui.add_space(4.0);
-            for d in &defaults {
-                let already = self.instance_library.folders.iter().any(|f| f == &d.path);
-                ui.horizontal_wrapped(|ui| {
-                    let status = if d.exists { "found" } else { "not found" };
-                    let label = format!("[{}] {}  —  {}", d.launcher, status, d.path);
-                    if already {
-                        ui.add_enabled(false, egui::Button::new("Added"));
-                    } else if ui.button("Add").clicked() {
-                        add_one = Some(d.path.clone());
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.columns(2, |cols| {
+                // LEFT COLUMN
+                cols[0].group(|ui| {
+                    ui.label(egui::RichText::new("Behavior").strong());
+                    ui.add_space(4.0);
+                    let mut resume = self.app_state.resume_last_project;
+                    if ui.checkbox(&mut resume, "Resume last project on launch").changed() {
+                        self.app_state.resume_last_project = resume;
+                        let _ = self.app_state.save();
                     }
-                    if d.exists { ui.label(label); } else { ui.label(egui::RichText::new(label).weak()); }
+                    let mut remember_tab = self.app_state.remember_last_tab;
+                    if ui.checkbox(&mut remember_tab, "Remember last tab on launch").changed() {
+                        self.app_state.remember_last_tab = remember_tab;
+                        if remember_tab {
+                            self.app_state.last_tab = serde_json::to_value(self.tab).ok().and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_else(|| "dashboard".to_string());
+                        }
+                        let _ = self.app_state.save();
+                    }
+                    let mut sidebar_hover = self.app_state.sidebar_hover_popout;
+                    if ui.checkbox(&mut sidebar_hover, "Sidebar hover popout").changed() {
+                        self.app_state.sidebar_hover_popout = sidebar_hover;
+                        let _ = self.app_state.save();
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Editor").strong());
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Open tabs limit:");
+                        let mut limit = self.kube_max_open_tabs as i64;
+                        if ui.add(egui::DragValue::new(&mut limit).range(1..=40).speed(1)).changed() {
+                            self.kube_max_open_tabs = limit.clamp(1, 40) as usize;
+                        }
+                    });
+                    ui.checkbox(&mut self.kube_zebra_stripes, "Brighten every other line (subtle)");
+                    ui.checkbox(&mut self.kube_auto_indent, "Auto-indent (basic)");
+                    ui.small("Zebra stripes are low-opacity to avoid fighting syntax colors.");
+                    ui.add_space(6.0);
+                    ui.label("External editor command:");
+                    let resp = ui.add(egui::TextEdit::singleline(&mut self.app_state.external_editor_command).desired_width(f32::INFINITY).hint_text("code --goto {path}  /  zed {path}  /  kate {path}"));
+                    if resp.changed() { let _ = self.app_state.save(); }
+                    ui.small("Used by right-click > Open in external editor. {path} is replaced with the file path (appended if omitted).");
                 });
-            }
-            if add_all {
-                let mut added = 0usize;
-                let mut found = 0usize;
-                for d in defaults.iter().filter(|d| d.exists) {
-                    found += 1;
-                    if self.instance_library.add_folder(d.path.clone()) { added += 1; }
-                }
-                self.refresh_scanned_instances();
-                self.persist_instance_library();
-                self.status = format!("Added {} default folder(s) ({} detected).", added, found);
-            } else if let Some(path) = add_one {
-                let existed = instances::scan_folder(&path).len();
-                let added = self.instance_library.add_folder(path.clone());
-                self.refresh_scanned_instances();
-                self.persist_instance_library();
-                self.status = if added {
-                    format!("Added folder ({} instance(s) found): {}", existed, path)
-                } else {
-                    format!("Folder already saved ({} instance(s) found): {}", existed, path)
-                };
-            }
-        });
 
-        ui.add_space(8.0);
+                cols[0].add_space(8.0);
+                cols[0].group(|ui| {
+                    ui.label(egui::RichText::new("LSP (JavaScript / TypeScript)").strong());
+                    ui.small("Local stdio language server (no remote host).");
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.lsp_enabled, "Enable LSP (auto-start when available)");
+                    ui.horizontal(|ui| {
+                        ui.label("Command:");
+                        ui.add(egui::TextEdit::singleline(&mut self.lsp_command).desired_width(f32::INFINITY));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Start / Restart LSP").clicked() { self.lsp_start(); }
+                        if ui.button("Stop LSP").clicked() { self.lsp_stop(); }
+                    });
+                    ui.small(format!("Status: {}", self.lsp_status));
+                    ui.small("Recommended: `typescript-language-server --stdio` (Node/npm required).");
+                });
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Paths / instance folders").strong());
-            ui.horizontal(|ui| {
-                ui.label("Folder path:");
-                ui.add(egui::TextEdit::singleline(&mut self.new_folder_input).desired_width(420.0).hint_text("Folder that contains instance folders"));
-                if ui.button("Add folder").clicked() { self.add_folder_from_input(); }
-                if ui.button("Browse + add folder").clicked() { self.pick_and_add_folder(); }
-                if ui.button("Rescan folders").clicked() {
-                    self.refresh_scanned_instances();
-                    self.status = format!("Scanned {} folder(s), found {} instance(s).", self.instance_library.folders.len(), self.scanned_instances.len());
-                }
-            });
-            ui.small(format!("Library file: {}", instances::config_location_label()));
-            ui.small(format!("State file: {}", instances::state_location_label()));
-        });
+                cols[0].add_space(8.0);
+                cols[0].group(|ui| {
+                    ui.label(egui::RichText::new("Storage / Database").strong());
+                    ui.small("Mod scan cache is local SQLite. Empty scans are skipped.");
+                    ui.small("Remote SQL servers not supported yet; point the DB path to a synced/mounted folder if needed.");
+                    ui.add_space(4.0);
+                    let db_path = self.mod_scan_db.as_ref().map(|d| d.path.display().to_string()).unwrap_or_else(|| "(unavailable)".to_string());
+                    ui.label(egui::RichText::new(format!("Current DB: {}", db_path)).small());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.app_state.mod_db_path).desired_width(f32::INFINITY).hint_text("Empty = default local SQLite DB"));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply / Reopen").clicked() {
+                            let p = self.app_state.mod_db_path.trim().to_string();
+                            let res = if p.is_empty() { ModCacheDb::open_default() } else { ModCacheDb::open_path(std::path::PathBuf::from(&p)) };
+                            match res {
+                                Ok(db) => { self.mod_scan_db = Some(db); let _ = self.app_state.save(); self.db_status = "Database opened.".into(); self.refresh_db_view(); }
+                                Err(e) => { self.db_status = format!("Failed to open DB: {e:#}"); }
+                            }
+                        }
+                        if ui.button("Use default").clicked() {
+                            self.app_state.mod_db_path.clear();
+                            match ModCacheDb::open_default() {
+                                Ok(db) => { self.mod_scan_db = Some(db); let _ = self.app_state.save(); self.db_status = "Using default database.".into(); self.refresh_db_view(); }
+                                Err(e) => self.db_status = format!("Failed to open default DB: {e:#}"),
+                            }
+                        }
+                    });
+                    if !self.db_status.is_empty() { ui.small(&self.db_status); }
+                });
 
-        ui.add_space(8.0);
-
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Editor").strong());
-            ui.horizontal(|ui| {
-                ui.label("Open tabs limit:");
-                let mut limit = self.kube_max_open_tabs as i64;
-                if ui.add(egui::DragValue::new(&mut limit).range(1..=40).speed(1)).changed() {
-                    self.kube_max_open_tabs = limit.clamp(1, 40) as usize;
-                }
-            });
-            ui.checkbox(&mut self.kube_zebra_stripes, "Brighten every other line (subtle)");
-            ui.checkbox(&mut self.kube_auto_indent, "Auto-indent (basic)");
-            ui.small("Zebra stripes are intentionally low-opacity so they don't fight syntax colors.");
-        });
-
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("LSP (JavaScript / TypeScript)").strong());
-            ui.small("Uses a local Language Server Protocol server over stdio. No remote LSP host needed.");
-            ui.small("Recommended JS command: typescript-language-server --stdio (requires Node/npm and the package installed).");
-            ui.checkbox(&mut self.lsp_enabled, "Enable LSP (auto-start when available)");
-            ui.horizontal(|ui| {
-                ui.label("Command:");
-                ui.add(egui::TextEdit::singleline(&mut self.lsp_command).desired_width(360.0));
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Start / Restart LSP").clicked() { self.lsp_start(); }
-                if ui.button("Stop LSP").clicked() { self.lsp_stop(); }
-            });
-            ui.small(format!("Status: {}", self.lsp_status));
-        });
-
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Storage / Database").strong());
-            ui.small("Mod scan cache is local SQLite. Store only scans with extracted items/assets/names (empty scans are skipped).");
-            ui.small("Remote SQL server connections are not supported yet. For remote workflows, point the DB path to a synced/mounted folder.");
-            let db_path = self.mod_scan_db.as_ref().map(|d| d.path.display().to_string()).unwrap_or_else(|| "(unavailable)".to_string());
-            ui.label(format!("Current DB: {}", db_path));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.app_state.mod_db_path).desired_width(520.0).hint_text("Empty = default local SQLite DB"));
-                if ui.button("Apply / Reopen").clicked() {
-                    let p = self.app_state.mod_db_path.trim().to_string();
-                    let res = if p.is_empty() { ModCacheDb::open_default() } else { ModCacheDb::open_path(std::path::PathBuf::from(&p)) };
-                    match res {
-                        Ok(db) => { self.mod_scan_db = Some(db); let _ = self.app_state.save(); self.db_status = "Database opened.".into(); self.refresh_db_view(); }
-                        Err(e) => { self.db_status = format!("Failed to open DB: {e:#}"); }
+                // RIGHT COLUMN
+                cols[1].group(|ui| {
+                    ui.label(egui::RichText::new("Instance folders").strong());
+                    ui.small("Bind launcher folders so modpacks appear in the top dropdown and Dashboard.");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.new_folder_input).desired_width(f32::INFINITY).hint_text("Folder that contains instance folders"));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Add folder").clicked() { self.add_folder_from_input(); }
+                        if ui.button("Browse + add").clicked() { self.pick_and_add_folder(); }
+                        if ui.button("Rescan").clicked() {
+                            self.refresh_scanned_instances();
+                            self.status = format!("Scanned {} folder(s), found {} instance(s).", self.instance_library.folders.len(), self.scanned_instances.len());
+                        }
+                    });
+                    ui.small(format!("Library: {}", instances::config_location_label()));
+                    ui.small(format!("State: {}", instances::state_location_label()));
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Detected launcher defaults").strong());
+                    ui.small("Add common locations (only existing paths are useful).");
+                    let defaults = instances::default_instance_folders();
+                    let mut add_one: Option<String> = None;
+                    let mut add_all = false;
+                    ui.horizontal(|ui| {
+                        if ui.button("Add all detected").clicked() { add_all = true; }
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().id_salt("settings_defaults_scroll").max_height(260.0).show(ui, |ui| {
+                        for d in &defaults {
+                            let already = self.instance_library.folders.iter().any(|f| f == &d.path);
+                            ui.horizontal_wrapped(|ui| {
+                                let status = if d.exists { "found" } else { "missing" };
+                                let label = format!("[{}] {} — {}", d.launcher, status, d.path);
+                                if already {
+                                    ui.add_enabled(false, egui::Button::new("Added"));
+                                } else if d.exists && ui.button("Add").clicked() {
+                                    add_one = Some(d.path.clone());
+                                } else if !d.exists {
+                                    ui.add_enabled(false, egui::Button::new("Add"));
+                                }
+                                if d.exists { ui.small(label); } else { ui.small(egui::RichText::new(label).weak()); }
+                            });
+                        }
+                    });
+                    if add_all {
+                        let mut added = 0usize;
+                        let mut found = 0usize;
+                        for d in defaults.iter().filter(|d| d.exists) {
+                            found += 1;
+                            if self.instance_library.add_folder(d.path.clone()) { added += 1; }
+                        }
+                        self.refresh_scanned_instances();
+                        self.persist_instance_library();
+                        self.status = format!("Added {} default folder(s) ({} detected).", added, found);
+                    } else if let Some(path) = add_one {
+                        let existed = instances::scan_folder(&path).len();
+                        let added = self.instance_library.add_folder(path.clone());
+                        self.refresh_scanned_instances();
+                        self.persist_instance_library();
+                        self.status = if added {
+                            format!("Added folder ({} instance(s) found): {}", existed, path)
+                        } else {
+                            format!("Folder already saved ({} instance(s) found): {}", existed, path)
+                        };
                     }
-                }
-                if ui.button("Use default").clicked() {
-                    self.app_state.mod_db_path.clear();
-                    match ModCacheDb::open_default() {
-                        Ok(db) => { self.mod_scan_db = Some(db); let _ = self.app_state.save(); self.db_status = "Using default database.".into(); self.refresh_db_view(); }
-                        Err(e) => self.db_status = format!("Failed to open default DB: {e:#}"),
-                    }
-                }
-            });
-            if !self.db_status.is_empty() { ui.small(&self.db_status); }
-        });
+                });
 
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Formatting (Prettier)").strong());
-            ui.small("Formatting runs locally via Prettier CLI (tries `npx --yes prettier ...`, then `prettier ...`).");
-            ui.small("No hosted Prettier server is needed.");
+                cols[1].add_space(8.0);
+                cols[1].group(|ui| {
+                    ui.label(egui::RichText::new("Formatting (Prettier)").strong());
+                    ui.small("Local CLI only (no hosted server). Tries `npx --yes prettier ...`, then `prettier ...`.");
+                    ui.small("Use the Format button in the KubeJS editor for .js/.ts/.json files.");
+                });
+
+                cols[1].add_space(8.0);
+                cols[1].group(|ui| {
+                    ui.label(egui::RichText::new("Keybinds (editor)").strong());
+                    ui.small("VS Code-style shortcuts. Edit to rebind (format: Ctrl+Shift+K, Alt+Up, Tab). Saved automatically.");
+                    ui.add_space(4.0);
+                    let mut changed = false;
+                    egui::Grid::new("keybinds_grid").striped(true).min_col_width(120.0).show(ui, |ui| {
+                        ui.strong("Action"); ui.strong("Key"); ui.end_row();
+                        let kb = &mut self.app_state.keybinds;
+                        let rows: Vec<(&str, &mut String)> = vec![
+                            ("Save file", &mut kb.save),
+                            ("Find", &mut kb.find),
+                            ("Replace", &mut kb.replace),
+                            ("Undo", &mut kb.undo),
+                            ("Redo", &mut kb.redo),
+                            ("Toggle line comment", &mut kb.toggle_comment),
+                            ("Indent selection/line", &mut kb.indent),
+                            ("Outdent selection/line", &mut kb.outdent),
+                            ("Move line up", &mut kb.move_line_up),
+                            ("Move line down", &mut kb.move_line_down),
+                            ("Duplicate line/selection down", &mut kb.duplicate_line_down),
+                            ("Duplicate line/selection up", &mut kb.duplicate_line_up),
+                            ("Delete line(s)", &mut kb.delete_line),
+                            ("Select line", &mut kb.select_line),
+                            ("Insert line below", &mut kb.insert_line_below),
+                            ("Insert line above", &mut kb.insert_line_above),
+                            ("Go to line (placeholder)", &mut kb.go_to_line),
+                            ("Focus file filter (placeholder)", &mut kb.focus_file_filter),
+                            ("Format (Prettier)", &mut kb.format),
+                            ("Close tab", &mut kb.close_tab),
+                        ];
+                        for (label, val) in rows {
+                            ui.label(label);
+                            if ui.add(egui::TextEdit::singleline(val).desired_width(140.0)).changed() { changed = true; }
+                            ui.end_row();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Reset keybinds to defaults").clicked() {
+                            self.app_state.keybinds = crate::instances::EditorKeybinds::default();
+                            changed = true;
+                        }
+                    });
+                    if changed { let _ = self.app_state.save(); }
+                    ui.add_space(4.0);
+                    ui.small("Notes: comment toggle uses // for JS/TS/JSON-ish and # for TOML/YAML/properties-style configs. Ctrl+D multi-cursor is not supported by the current editor widget.");
+                });
+            });
         });
     }
 
@@ -2055,25 +2962,10 @@ impl PackBenchApp {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Modpack Workspace");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("dashboard_view")
-                    .selected_text("⚙ View")
-                    .show_ui(ui, |ui| {
-                        ui.checkbox(&mut self.ui.dashboard_summary, "Summary / quick cards");
-                        ui.checkbox(&mut self.ui.dashboard_instances, "Saved instances");
-                        ui.checkbox(&mut self.ui.dashboard_defaults, "Default launcher locations");
-                        ui.checkbox(&mut self.ui.dashboard_folders, "Bound folders");
-                        ui.checkbox(&mut self.ui.dashboard_scanned, "Instances found in folders");
-                        if ui.button("Show all").clicked() {
-                            self.ui = UiVisibility::default_on();
-                        }
-                    });
-            });
         });
         ui.add_space(8.0);
         if self.ui.dashboard_summary {
         let mp_summary = self.modpack.as_ref().map(|mp| mp.summary());
-        let probe_dirs: Vec<PathBuf> = self.modpack.as_ref().map(|mp| mp.probe_dirs.clone()).unwrap_or_default();
         let kube_script_count = self.kube_project.as_ref().map(|p| p.scripts.len()).unwrap_or(0);
         let chapter_count = self.quest_files.iter().filter(|f| f.kind == QuestFileKind::Chapter).count();
         let quest_count: usize = self.quest_files.iter().map(|f| f.quest_count()).sum();
@@ -2082,56 +2974,38 @@ impl PackBenchApp {
         let item_count: usize = self.mod_index.items_by_mod.values().map(|s| s.len()).sum();
         let ns_count = self.mod_index.items_by_mod.len();
 
-        if let Some(summary) = mp_summary {
+        if mp_summary.is_some() {
+            let loader = match (&self.modpack.as_ref().and_then(|m| m.loader_name.clone()), &self.modpack.as_ref().and_then(|m| m.loader_version.clone())) {
+                (Some(n), Some(v)) => format!("{} {}", n, v),
+                (Some(n), None) => n.clone(),
+                (None, Some(v)) => v.clone(),
+                (None, None) => "Unknown".to_string(),
+            };
+            let mc_ver = self.modpack.as_ref().and_then(|m| m.minecraft_version.clone()).unwrap_or_else(|| "Unknown".to_string());
+            let mp_name = self.modpack.as_ref().map(|m| m.name()).unwrap_or_else(|| "Unknown".to_string());
+            let mp_root = self.modpack.as_ref().map(|m| m.root.display().to_string()).unwrap_or_default();
+
             ui.group(|ui| {
-                ui.label(summary);
-            });
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.group(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("KubeJS").strong());
-                        ui.label(format!("{} script/asset files scanned", kube_script_count));
-                        if ui.button("Open KubeJS workspace").clicked() { self.tab = Tab::KubeJs; self.save_current_tab_state(); }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("FTBQuests").strong());
-                        ui.label(format!("{} chapters, {} quests total", chapter_count, quest_count));
-                        if ui.button("Open Quests workspace").clicked() { self.tab = Tab::Quests; self.save_current_tab_state(); }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Mods").strong());
-                        ui.label(format!("{} mod records, {} jars scanned", mod_record_count, jar_count));
-                        if ui.button("Open Mods").clicked() { self.tab = Tab::Mods; self.save_current_tab_state(); }
-                    });
-                });
-                ui.group(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Items / Groups").strong());
-                        ui.label(format!("{} item IDs across {} namespaces", item_count, ns_count));
-                        if ui.button("Open Items / Groups").clicked() { self.tab = Tab::Items; self.save_current_tab_state(); }
+                ui.set_min_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(mp_name).strong().size(16.0));
+                    ui.small(&mp_root);
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("MC").weak()); ui.monospace(&mc_ver); ui.separator();
+                        ui.label(egui::RichText::new("Loader").weak()); ui.monospace(&loader); ui.separator();
+                        ui.label(egui::RichText::new("Mods").weak()); ui.monospace(format!("{}", self.jar_mods.len())); ui.separator();
+                        ui.label(egui::RichText::new("KubeJS files").weak()); ui.monospace(format!("{}", kube_script_count)); ui.separator();
+                        ui.label(egui::RichText::new("Chapters").weak()); ui.monospace(format!("{}", chapter_count)); ui.separator();
+                        ui.label(egui::RichText::new("Quests").weak()); ui.monospace(format!("{}", quest_count)); ui.separator();
+                        ui.label(egui::RichText::new("Item IDs").weak()); ui.monospace(format!("{}", item_count)); ui.separator();
+                        ui.label(egui::RichText::new("Namespaces").weak()); ui.monospace(format!("{}", ns_count)); ui.separator();
+                        ui.label(egui::RichText::new("Mod records").weak()); ui.monospace(format!("{}", mod_record_count));
                     });
                 });
             });
 
             ui.add_space(10.0);
-            ui.collapsing("ProbeJS / data integration notes", |ui| {
-                ui.label("ProbeJS definitions are used for recipe/item/type autocomplete in-game. This tool detects probe dumps if present.");
-                if probe_dirs.is_empty() {
-                    ui.label("Status: no ProbeJS dump found in this instance.");
-                    ui.label("Tip: run ProbeJS in-game (e.g. /probejs dump) then reload this modpack. Common locations: kubejs/probe, kubejs/config/probejs.json, .probe.");
-                } else {
-                    ui.label("Detected ProbeJS-related paths:");
-                    for p in &probe_dirs { ui.monospace(p.display().to_string()); }
-                }
-            });
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
         } else {
             ui.label("No modpack loaded.");
             ui.label("Use the path box above, or pick a saved instance below.");
@@ -2140,8 +3014,10 @@ impl PackBenchApp {
         }
 
         if self.ui.dashboard_instances {
-        ui.heading("Instances");
-        ui.small("Saved instances and scanned folders. Manage paths/folder settings in the Settings tab.");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Instances");
+            ui.small("Saved instances and scanned folders. Manage paths/folder settings in the Settings tab.");
+        });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open Settings (paths/folders)").clicked() { self.tab = Tab::Settings; self.save_current_tab_state(); }
@@ -2152,122 +3028,146 @@ impl PackBenchApp {
         });
 
         ui.add_space(8.0);
-
+        let panel_h = ((ui.available_height() - 24.0) * 0.42).clamp(180.0, 360.0);
         let total_w = ui.available_width().max(400.0);
         let left_w = (total_w * 0.5).clamp(220.0, total_w - 220.0);
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(egui::vec2(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                egui::Resize::default().id_salt("saved_instances_resize").default_width(left_w).default_height(260.0).min_width(120.0).min_height(80.0).max_width((total_w - 120.0).max(120.0)).show(ui, |ui| {
-                    ui.group(|ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(egui::RichText::new("Saved instances").strong());
-                        ui.small("Pinned instances for one-click open.");
-                        ui.separator();
-                        if self.instance_library.saved.is_empty() {
-                            ui.label(egui::RichText::new("No saved instances yet.").weak());
-                        } else {
-                            let mut open_path: Option<String> = None;
-                            let mut remove_path: Option<String> = None;
-                            egui::ScrollArea::both().id_salt("saved_instances").auto_shrink([false, false]).show(ui, |ui| {
-                                for inst in &self.instance_library.saved {
-                                    ui.horizontal(|ui| {
-                                        let label = format!("{}  —  {}", inst.name, inst.path);
-                                        if ui.button("Open").clicked() {
-                                            open_path = Some(inst.path.clone());
-                                        }
-                                        if ui.small_button("Remove").clicked() {
-                                            remove_path = Some(inst.path.clone());
-                                        }
-                                        ui.label(label);
-                                    });
-                                }
-                            });
-                            if let Some(p) = open_path {
-                                self.open_instance_path(&p);
+            ui.allocate_ui_with_layout(egui::vec2(left_w, panel_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.label(egui::RichText::new("Saved instances").strong());
+                    ui.small("Pinned instances for one-click open.");
+                    ui.separator();
+                    if self.instance_library.saved.is_empty() {
+                        ui.label(egui::RichText::new("No saved instances yet.").weak());
+                    } else {
+                        let mut open_path: Option<String> = None;
+                        let mut remove_path: Option<String> = None;
+                        egui::ScrollArea::both().id_salt("saved_instances").auto_shrink([false, false]).show(ui, |ui| {
+                            for inst in &self.instance_library.saved {
+                                ui.horizontal(|ui| {
+                                    ui_instance_icon(ui, inst.icon_path.as_deref(), 22.0);
+                                    let label = format!("{}  —  {}", inst.name, inst.path);
+                                    if ui.button("Open").clicked() { open_path = Some(inst.path.clone()); }
+                                    if ui.small_button("Remove").clicked() { remove_path = Some(inst.path.clone()); }
+                                    ui.label(label);
+                                });
                             }
-                            if let Some(p) = remove_path {
-                                self.instance_library.remove_saved(&p);
-                                self.persist_instance_library();
-                                self.status = "Removed saved instance.".into();
-                            }
+                        });
+                        if let Some(p) = open_path { self.open_instance_path(&p); }
+                        if let Some(p) = remove_path {
+                            self.instance_library.remove_saved(&p);
+                            self.persist_instance_library();
+                            self.status = "Removed saved instance.".into();
                         }
-                    });
+                    }
                 });
             });
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                egui::Resize::default().id_salt("instance_folders_resize").default_height(260.0).min_width(120.0).min_height(80.0).show(ui, |ui| {
-                    ui.group(|ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(egui::RichText::new("Instance folders").strong());
-                        ui.small("Folders scanned for instances (bind a whole launcher folder).");
-                        ui.separator();
-                        if self.instance_library.folders.is_empty() {
-                            ui.label(egui::RichText::new("No folders bound yet.").weak());
-                        } else {
-                            let mut remove_folder: Option<String> = None;
-                            egui::ScrollArea::both().id_salt("instance_folders").auto_shrink([false, false]).show(ui, |ui| {
-                                for folder in &self.instance_library.folders.clone() {
-                                    ui.horizontal(|ui| {
-                                        if ui.small_button("Remove").clicked() {
-                                            remove_folder = Some(folder.clone());
-                                        }
-                                        ui.label(folder);
-                                    });
-                                }
-                            });
-                            if let Some(f) = remove_folder {
-                                self.instance_library.remove_folder(&f);
-                                self.refresh_scanned_instances();
-                                self.persist_instance_library();
-                                self.status = "Removed folder.".into();
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), panel_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.label(egui::RichText::new("Instance folders").strong());
+                    ui.small("Folders scanned for instances (bind a whole launcher folder).");
+                    ui.separator();
+                    if self.instance_library.folders.is_empty() {
+                        ui.label(egui::RichText::new("No folders bound yet.").weak());
+                    } else {
+                        let mut remove_folder: Option<String> = None;
+                        egui::ScrollArea::both().id_salt("instance_folders").auto_shrink([false, false]).show(ui, |ui| {
+                            for folder in &self.instance_library.folders.clone() {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Remove").clicked() { remove_folder = Some(folder.clone()); }
+                                    ui.label(folder);
+                                });
                             }
+                        });
+                        if let Some(f) = remove_folder {
+                            self.instance_library.remove_folder(&f);
+                            self.refresh_scanned_instances();
+                            self.persist_instance_library();
+                            self.status = "Removed folder.".into();
                         }
-                    });
+                    }
                 });
-
             });
         });
 
         if self.ui.dashboard_scanned {
         ui.add_space(8.0);
-        egui::Resize::default().id_salt("scanned_instances_resize").default_height(260.0).min_width(120.0).min_height(80.0).show(ui, |ui| {
-            ui.group(|ui| {
-                ui.set_min_width(ui.available_width());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Instances found in bound folders").strong());
-                ui.small("Click Open to load. Click Pin to also save it as a named instance.");
-                ui.separator();
-                if self.scanned_instances.is_empty() {
-                    ui.label(egui::RichText::new("No instances found. Add a folder that contains instance subfolders.").weak());
-                } else {
-                    let mut open_path: Option<String> = None;
-                    let mut pin_inst: Option<SavedInstance> = None;
-                    egui::ScrollArea::both().id_salt("scanned_instances").auto_shrink([false, false]).show(ui, |ui| {
-                        for inst in &self.scanned_instances {
-                            ui.horizontal(|ui| {
-                                if ui.button("Open").clicked() {
-                                    open_path = Some(inst.path.clone());
-                                }
-                                if ui.small_button("Pin").clicked() {
-                                    pin_inst = Some(inst.clone());
-                                }
-                                ui.label(format!("{}  —  {}", inst.name, inst.path));
-                            });
-                        }
-                    });
-                    if let Some(p) = open_path {
-                        self.open_instance_path(&p);
+                ui.small(format!("({})", self.scanned_instances.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut grid = self.app_state.dashboard_instances_grid;
+                    if ui.selectable_label(!grid, "Rows").clicked() { grid = false; }
+                    if ui.selectable_label(grid, "Grid").clicked() { grid = true; }
+                    if grid != self.app_state.dashboard_instances_grid {
+                        self.app_state.dashboard_instances_grid = grid;
+                        let _ = self.app_state.save();
                     }
-                    if let Some(inst) = pin_inst {
-                        let added = self.instance_library.add_saved(inst.name.clone(), inst.path.clone());
-                        self.persist_instance_library();
-                        self.status = if added {
-                            format!("Saved instance: {}", inst.name)
-                        } else {
-                            format!("Instance already saved: {}", inst.name)
-                        };
-                    }
-                }
+                    ui.label("Layout:");
+                });
             });
+            ui.small("Click Open to load. Click Pin to also save it as a named instance.");
+            ui.separator();
+            if self.scanned_instances.is_empty() {
+                ui.label(egui::RichText::new("No instances found. Add a folder that contains instance subfolders.").weak());
+            } else {
+                let mut open_path: Option<String> = None;
+                let mut pin_inst: Option<SavedInstance> = None;
+                let remaining_h = ui.available_height().max(220.0);
+                egui::ScrollArea::vertical().id_salt("scanned_instances").auto_shrink([false, false]).min_scrolled_height(remaining_h).show(ui, |ui| {
+                    if self.app_state.dashboard_instances_grid {
+                        let card_w = 300.0_f32;
+                        let avail = ui.available_width().max(card_w);
+                        let cols = ((avail / (card_w + 10.0)).floor() as usize).max(1);
+                        egui::Grid::new("scanned_instances_grid").num_columns(cols).spacing([10.0, 10.0]).min_col_width(card_w).show(ui, |ui| {
+                            for (i, inst) in self.scanned_instances.iter().enumerate() {
+                                ui.group(|ui| {
+                                    ui.set_min_width(card_w);
+                                    ui.set_max_width(card_w);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui_instance_icon(ui, inst.icon_path.as_deref(), 28.0);
+                                            ui.vertical(|ui| {
+                                                ui.label(egui::RichText::new(&inst.name).strong());
+                                                ui.small(&inst.path);
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Open").clicked() { open_path = Some(inst.path.clone()); }
+                                            if ui.small_button("Pin").clicked() { pin_inst = Some(inst.clone()); }
+                                        });
+                                    });
+                                });
+                                if (i + 1) % cols == 0 { ui.end_row(); }
+                            }
+                        });
+                    } else {
+                        egui::ScrollArea::horizontal().id_salt("scanned_instances_rows_h").auto_shrink([false, false]).show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                for inst in &self.scanned_instances {
+                                    ui.horizontal(|ui| {
+                                        ui_instance_icon(ui, inst.icon_path.as_deref(), 22.0);
+                                        if ui.button("Open").clicked() { open_path = Some(inst.path.clone()); }
+                                        if ui.small_button("Pin").clicked() { pin_inst = Some(inst.clone()); }
+                                        ui.label(format!("{}  —  {}", inst.name, inst.path));
+                                    });
+                                }
+                            });
+                        });
+                    }
+                });
+                if let Some(p) = open_path { self.open_instance_path(&p); }
+                if let Some(inst) = pin_inst {
+                    let added = self.instance_library.add_saved(inst.name.clone(), inst.path.clone());
+                    self.persist_instance_library();
+                    self.status = if added { format!("Saved instance: {}", inst.name) } else { format!("Instance already saved: {}", inst.name) };
+                }
+            }
         });
 
         }
@@ -2648,6 +3548,7 @@ impl PackBenchApp {
                 if !seen.insert(key) { continue; }
                 self.config_project.files.push(ConfigFileEntry {
                     path: p.to_path_buf(),
+                    root: root.clone(),
                     rel,
                     source: source.clone(),
                     world: world.clone(),
@@ -2740,7 +3641,7 @@ impl PackBenchApp {
         let mut reload_now = false;
         let mut promote_now = false;
 
-        egui::SidePanel::left("configs_list").resizable(true).default_width(340.0).width_range(180.0..=900.0).show_inside(ui, |ui| {
+        let panel_resp = egui::SidePanel::left("configs_list").resizable(true).default_width(self.ui_panel_size("configs_list", 340.0)).width_range(180.0..=900.0).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Mod/search:");
                 ui.text_edit_singleline(&mut self.config_filter);
@@ -2753,15 +3654,20 @@ impl PackBenchApp {
             });
             ui.small("Nested like the real folder structure. Search matches across all 3 locations.");
             ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Expand all").clicked() { self.app_state.config_tree_expanded = Some(true); self.config_tree_bulk_action = Some(true); let _ = self.app_state.save(); }
+                if ui.small_button("Collapse all").clicked() { self.app_state.config_tree_expanded = Some(false); self.config_tree_bulk_action = Some(false); let _ = self.app_state.save(); }
+                if ui.small_button("Reset").clicked() { self.app_state.config_tree_expanded = None; self.config_tree_bulk_action = None; self.config_tree_branch_action = None; let _ = self.app_state.save(); }
+                if ui.small_button("Refresh").clicked() { self.refresh_config_project(); self.status = "Config file list refreshed.".into(); }
+                ui.small(egui::RichText::new("Right-click folders/files for actions").weak());
+            });
+            ui.separator();
 
-            if self.config_project.files.is_empty() {
-                ui.label(egui::RichText::new("No config files found (load a modpack).").weak());
-            }
-
+            let mut fs_actions: Vec<FsTreeAction> = Vec::new();
             egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
                 let filter = self.config_filter.to_lowercase();
                 // source/world -> nested folder tree
-                let mut source_groups: std::collections::BTreeMap<String, ConfigTreeNode> = std::collections::BTreeMap::new();
+                let mut source_groups: std::collections::BTreeMap<String, (ConfigTreeNode, PathBuf)> = std::collections::BTreeMap::new();
                 for (i, f) in self.config_project.files.iter().enumerate() {
                     let source_ok = match self.config_source_filter {
                         ConfigSourceFilter::All => true,
@@ -2774,27 +3680,216 @@ impl PackBenchApp {
                     if !filter.is_empty() && !hay.contains(&filter) { continue; }
 
                     let source_group = if f.world.is_empty() { f.source.clone() } else { format!("{} / {}", f.source, f.world) };
-                    let root = source_groups.entry(source_group).or_default();
+                    let entry = source_groups.entry(source_group).or_insert_with(|| (ConfigTreeNode::default(), f.root.clone()));
                     let parts: Vec<&str> = f.rel.split('/').filter(|p| !p.is_empty()).collect();
-                    insert_config_tree_path(root, &parts, i);
+                    insert_config_tree_path(&mut entry.0, &parts, i, &f.root);
+                }
+                // include empty directories so New Folder is visible immediately
+                if filter.is_empty() {
+                    let roots: Vec<(PathBuf, String, String)> = {
+                        let mut v = Vec::new();
+                        if let Some(mp) = self.modpack.as_ref() {
+                            if let Some(cfg) = &mp.config { v.push((cfg.clone(), "config".to_string(), String::new())); }
+                            let defaultconfigs = mp.minecraft.join("defaultconfigs");
+                            if defaultconfigs.is_dir() { v.push((defaultconfigs, "defaultconfigs".to_string(), String::new())); }
+                            let saves = mp.minecraft.join("saves");
+                            if saves.is_dir() {
+                                if let Ok(rd) = std::fs::read_dir(&saves) {
+                                    for e in rd.flatten() {
+                                        let p = e.path();
+                                        if !p.is_dir() { continue; }
+                                        let sc = p.join("serverconfig");
+                                        if sc.is_dir() {
+                                            let world = p.file_name().and_then(|s| s.to_str()).unwrap_or("world").to_string();
+                                            v.push((sc, "world-serverconfig".to_string(), world));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        v
+                    };
+                    for (root, source, world) in roots {
+                        let source_ok = match self.config_source_filter {
+                            ConfigSourceFilter::All => true,
+                            ConfigSourceFilter::Config => source == "config",
+                            ConfigSourceFilter::DefaultConfigs => source == "defaultconfigs",
+                            ConfigSourceFilter::WorldServerConfig => source == "world-serverconfig",
+                        };
+                        if !source_ok { continue; }
+                        let source_group = if world.is_empty() { source.clone() } else { format!("{} / {}", source, world) };
+                        let entry = source_groups.entry(source_group.clone()).or_insert_with(|| (ConfigTreeNode::default(), root.clone()));
+                        if let Ok(rd) = walkdir::WalkDir::new(&root).min_depth(1).into_iter().collect::<Result<Vec<_>, _>>() {
+                            for de in rd {
+                                if !de.file_type().is_dir() { continue; }
+                                let rel = de.path().strip_prefix(&root).unwrap_or(de.path()).to_string_lossy().replace('\\', "/");
+                                let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+                                if parts.is_empty() { continue; }
+                                // ensure folder node exists
+                                let mut cur = &mut entry.0;
+                                let mut cur_path = root.clone();
+                                for part in &parts {
+                                    cur_path = cur_path.join(part);
+                                    let n = cur.children.entry((*part).to_string()).or_default();
+                                    if n.dir_path.is_none() { n.dir_path = Some(cur_path.clone()); }
+                                    cur = n;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let selected = self.selected_config;
                 let dirty = self.config_dirty;
                 let filter_active = !filter.is_empty();
+                let bulk_action = self.config_tree_bulk_action.take();
+                let branch_action = self.config_tree_branch_action.take();
+                let ctx = ui.ctx().clone();
 
-                for (source_group, tree) in &source_groups {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Expand all").clicked() { self.app_state.config_tree_expanded = Some(true); self.config_tree_bulk_action = Some(true); let _ = self.app_state.save(); }
+                    if ui.small_button("Collapse all").clicked() { self.app_state.config_tree_expanded = Some(false); self.config_tree_bulk_action = Some(false); let _ = self.app_state.save(); }
+                    if ui.small_button("Reset").clicked() { self.app_state.config_tree_expanded = None; self.config_tree_bulk_action = None; self.config_tree_branch_action = None; let _ = self.app_state.save(); }
+                });
+                ui.separator();
+
+                for (source_group, (tree, src_root)) in &source_groups {
                     let total = count_config_tree_files(tree);
                     let source_header = format!("📁 {} ({})", source_group, total);
-                    egui::CollapsingHeader::new(egui::RichText::new(source_header).monospace().strong())
+                    let mut ch = egui::CollapsingHeader::new(egui::RichText::new(source_header).monospace().strong())
                         .id_salt(("cfg_src", source_group.as_str()))
-                        .default_open(source_group.starts_with("config") || filter_active)
-                        .show(ui, |ui| {
-                            render_config_tree_ui(ui, tree, selected, dirty, &mut open_idx, filter_active, 1, source_group);
-                        });
+                        .default_open(source_group.starts_with("config") || filter_active);
+                    if let Some(force) = bulk_action { ch = ch.open(Some(force)); }
+                    if let Some((bid, force)) = &branch_action {
+                        // force this source group or its descendants (not ancestors)
+                        if source_group == bid || source_group.starts_with(&(bid.clone() + "/")) || bid == source_group { ch = ch.open(Some(*force)); }
+                    }
+                    let resp = ch.show(ui, |ui| {
+                        render_config_tree_ui(ui, tree, &self.config_project.files, selected, dirty, &mut open_idx, filter_active, 1, source_group, bulk_action, &branch_action, &mut fs_actions, &mut self.config_tree_menu);
+                    });
+                    resp.header_response.context_menu(|ui| {
+                        if ui.button("New file here").clicked() { fs_actions.push(FsTreeAction::NewFile { dir: src_root.clone(), is_config: true }); ui.close_menu(); }
+                        if ui.button("New folder here").clicked() { fs_actions.push(FsTreeAction::NewFolder(src_root.clone())); ui.close_menu(); }
+                        ui.separator();
+                        if ui.button("Open folder location").clicked() { fs_actions.push(FsTreeAction::Reveal(src_root.clone())); ui.close_menu(); }
+                        if ui.button("Copy folder path").clicked() { copy_to_clipboard_text(&ctx, &src_root.display().to_string()); ui.close_menu(); }
+                        ui.separator();
+                        if ui.button("Expand this branch").clicked() { self.config_tree_branch_action = Some((source_group.clone(), true)); ui.close_menu(); }
+                        if ui.button("Collapse this branch").clicked() { self.config_tree_branch_action = Some((source_group.clone(), false)); ui.close_menu(); }
+                        ui.separator();
+                        if ui.button("Expand all").clicked() { self.app_state.config_tree_expanded = Some(true); self.config_tree_bulk_action = Some(true); let _ = self.app_state.save(); ui.close_menu(); }
+                        if ui.button("Collapse all").clicked() { self.app_state.config_tree_expanded = Some(false); self.config_tree_bulk_action = Some(false); let _ = self.app_state.save(); ui.close_menu(); }
+                    });
                 }
             });
+
+            // handle fs actions
+            for act in fs_actions {
+                match act {
+                    FsTreeAction::OpenFile(idx) => { open_idx = Some(idx); }
+                    FsTreeAction::OpenInEditor(path) => {
+                        let cmd = self.app_state.external_editor_command.clone();
+                        match open_in_external_editor(&cmd, &path) {
+                            Ok(_) => self.status = format!("Opened in external editor: {}", path.display()),
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    FsTreeAction::Reveal(path) => { open_file_location(&path); }
+                    FsTreeAction::Rename(path) => {
+                        let new_name = self.config_tree_menu.rename_text.trim().to_string();
+                        if self.config_tree_menu.rename_path.as_ref() == Some(&path) && !new_name.is_empty() {
+                            if let Some(parent) = path.parent() {
+                                let dest = parent.join(&new_name);
+                                if dest.exists() {
+                                    self.status = format!("Rename failed: target exists: {}", dest.display());
+                                } else {
+                                    match std::fs::rename(&path, &dest) {
+                                        Ok(_) => {
+                                            let was_selected = self.selected_config.and_then(|i| self.config_project.files.get(i)).map(|f| f.path == path).unwrap_or(false);
+                                            self.status = format!("Renamed to {}", dest.display());
+                                            self.refresh_config_project();
+                                            if was_selected {
+                                                if let Some((ni,_)) = self.config_project.files.iter().enumerate().find(|(_,x)| x.path == dest) {
+                                                    self.selected_config = Some(ni);
+                                                    self.load_selected_config();
+                                                }
+                                            }
+                                            self.config_tree_menu.rename_path = None;
+                                            self.config_tree_menu.rename_text.clear();
+                                        }
+                                        Err(e) => self.status = format!("Rename failed: {e}"),
+                                    }
+                                }
+                            }
+                        } else {
+                            self.config_tree_menu.rename_path = Some(path.clone());
+                            self.config_tree_menu.rename_text = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                        }
+                    }
+                    FsTreeAction::Delete(path) => {
+                        // confirm delete
+                        self.pending_delete_path = Some(path);
+                    }
+                    FsTreeAction::NewFile { dir, .. } => {
+                        // Create immediately with a unique default name, then enter rename mode in-place.
+                        let base = "new_config";
+                        let mut name = format!("{base}.toml");
+                        let mut n = 2;
+                        while dir.join(&name).exists() { name = format!("{base}_{n}.toml"); n += 1; }
+                        let dest = dir.join(&name);
+                        if let Some(parent) = dest.parent() { let _ = std::fs::create_dir_all(parent); }
+                        match std::fs::write(&dest, "") {
+                            Ok(_) => {
+                                self.status = format!("Created: {}", dest.display());
+                                self.refresh_config_project();
+                                // select the new file
+                                if let Some((ni,_)) = self.config_project.files.iter().enumerate().find(|(_,x)| x.path == dest) {
+                                    self.selected_config = Some(ni);
+                                    self.config_text.clear();
+                                    self.config_dirty = false;
+                                }
+                                self.config_tree_menu.new_item_dir = Some(dir.clone());
+                                self.config_tree_menu.new_item_is_folder = false;
+                                self.config_tree_menu.rename_path = Some(dest.clone());
+                                self.config_tree_menu.rename_text = name;
+                            }
+                            Err(e) => self.status = format!("Create failed: {e}"),
+                        }
+                    }
+                    FsTreeAction::NewFolder(dir) => {
+                        // Create immediately with a unique default name, then enter rename mode in-place.
+                        let base = "New folder";
+                        let mut name = base.to_string();
+                        let mut n = 2;
+                        while dir.join(&name).exists() { name = format!("{base} {n}"); n += 1; }
+                        let dest = dir.join(&name);
+                        match std::fs::create_dir_all(&dest) {
+                            Ok(_) => {
+                                self.status = format!("Created folder: {}", dest.display());
+                                self.refresh_config_project();
+                                self.config_tree_menu.new_item_dir = Some(dir.clone());
+                                self.config_tree_menu.new_item_name.clear();
+                                self.config_tree_menu.new_item_is_folder = false;
+                                self.config_tree_menu.rename_path = Some(dest.clone());
+                                self.config_tree_menu.rename_text = name;
+                                // expand the parent branch
+                                self.config_tree_branch_action = None;
+                                self.config_tree_bulk_action = None;
+                                self.app_state.config_tree_expanded = None;
+                                let _ = self.app_state.save();
+                            }
+                            Err(e) => self.status = format!("Create folder failed: {e}"),
+                        }
+                    }
+                    FsTreeAction::CopyPath(path) => { ui.ctx().copy_text(path.display().to_string()); self.status = "Copied path.".into(); }
+                    FsTreeAction::ExpandBranch(id) => { self.config_tree_branch_action = Some((id, true)); }
+                    FsTreeAction::CollapseBranch(id) => { self.config_tree_branch_action = Some((id, false)); }
+                }
+            }
+
+            // (inline rename/create handled inside tree rows)
         });
+        self.remember_ui_panel_size("configs_list", panel_resp.response.rect.width());
 
         if let Some(i) = open_idx {
             if self.selected_config != Some(i) {
@@ -2851,6 +3946,51 @@ impl PackBenchApp {
             editor = editor.desired_width(f32::INFINITY);
             editor = editor.desired_height(avail_h - 8.0);
             let out = editor.show(ui, &mut self.config_text);
+
+            if out.response.has_focus() {
+                let kb = self.app_state.keybinds.clone();
+                let sel = out.cursor_range
+                    .map(|r| {
+                        let a = r.primary.ccursor.index;
+                        let b = r.secondary.ccursor.index;
+                        (a.min(b), a.max(b))
+                    })
+                    .unwrap_or((0usize, 0usize));
+                if keybind_pressed(ui, &kb.save) {
+                    self.save_selected_config();
+                } else if keybind_pressed(ui, &kb.toggle_comment) {
+                    let prefix = comment_prefix_for_path(Some(&entry.path));
+                    let (new_text, ns, ne) = toggle_line_comments(&self.config_text, sel.0, sel.1, prefix);
+                    self.config_text = new_text;
+                    self.config_dirty = true;
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), out.response.id) {
+                        let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                        state.cursor.set_char_range(Some(cc));
+                        state.store(ui.ctx(), out.response.id);
+                    }
+                } else if keybind_pressed(ui, &kb.outdent) {
+                    let (new_text, ns, ne) = indent_lines(&self.config_text, sel.0, sel.1, true);
+                    self.config_text = new_text;
+                    self.config_dirty = true;
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), out.response.id) {
+                        let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                        state.cursor.set_char_range(Some(cc));
+                        state.store(ui.ctx(), out.response.id);
+                    }
+                } else if keybind_pressed(ui, &kb.indent) && (sel.0 != sel.1 || ui.input(|i| i.modifiers.shift)) {
+                    let (new_text, ns, ne) = indent_lines(&self.config_text, sel.0, sel.1, false);
+                    self.config_text = new_text;
+                    self.config_dirty = true;
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), out.response.id) {
+                        let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                        state.cursor.set_char_range(Some(cc));
+                        state.store(ui.ctx(), out.response.id);
+                    }
+                } else if keybind_pressed(ui, &kb.undo) || keybind_pressed(ui, &kb.redo) {
+                    self.status = "Undo/redo history is currently tracked in the KubeJS editor.".into();
+                }
+            }
+
             if out.response.changed() {
                 self.config_dirty = true;
             }
@@ -2868,15 +4008,6 @@ impl PackBenchApp {
                 ui.label(format!("({} files)", proj.scripts.len()));
                 ui.label(format!("Root: {}", proj.root.display()));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("kube_view").selected_text("⚙ View").show_ui(ui, |ui| {
-                    ui.checkbox(&mut self.ui.kube_browser, "File tree");
-                    ui.checkbox(&mut self.ui.kube_editor, "Code editor");
-                    ui.checkbox(&mut self.ui.kube_checker, "Diagnostics/checker");
-                    ui.checkbox(&mut self.ui.kube_history, "History / undo");
-                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
-                });
-            });
         });
         ui.separator();
 
@@ -2887,108 +4018,274 @@ impl PackBenchApp {
 
         let mut open_script: Option<usize> = None;
         let mut do_create_script = false;
+        let mut fs_actions: Vec<FsTreeAction> = Vec::new();
 
         if self.ui.kube_browser {
-        egui::SidePanel::left("kubejs_list").resizable(true).default_width(300.0).width_range(60.0..=1600.0).show_inside(ui, |ui| {
+        let mut panel = egui::SidePanel::left("kubejs_list").resizable(true).default_width(self.ui_panel_size("kubejs_list", 300.0)).width_range(180.0..=900.0);
+        let panel_resp = panel.show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Filter:");
                 ui.text_edit_singleline(&mut self.script_filter);
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.script_kind_filter, None, "All");
-                ui.selectable_value(&mut self.script_kind_filter, Some(ScriptKind::Startup), "startup");
-                ui.selectable_value(&mut self.script_kind_filter, Some(ScriptKind::Server), "server");
-                ui.selectable_value(&mut self.script_kind_filter, Some(ScriptKind::Client), "client");
-                ui.selectable_value(&mut self.script_kind_filter, Some(ScriptKind::Asset), "assets");
-            });
+            // (kind tabs removed; full tree shown)
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Expand all").clicked() {
-                    self.app_state.kube_tree_expanded = Some(true);
-                    let _ = self.app_state.save();
+                if ui.small_button("Expand all").clicked() { self.app_state.kube_tree_expanded = Some(true); self.kube_tree_bulk_action = Some(true); let _ = self.app_state.save(); }
+                if ui.small_button("Collapse all").clicked() { self.app_state.kube_tree_expanded = Some(false); self.kube_tree_bulk_action = Some(false); let _ = self.app_state.save(); }
+                if ui.small_button("Reset").clicked() { self.app_state.kube_tree_expanded = None; self.kube_tree_bulk_action = None; self.kube_tree_branch_action = None; let _ = self.app_state.save(); }
+                if ui.small_button("Refresh").clicked() {
+                    if let Some(root) = self.kube_project.as_ref().map(|p| p.root.clone()) {
+                        self.kube_project = scan_kubejs(&root).ok();
+                        self.status = "KubeJS file list refreshed.".into();
+                    }
                 }
-                if ui.small_button("Collapse all").clicked() {
-                    self.app_state.kube_tree_expanded = Some(false);
-                    let _ = self.app_state.save();
-                }
-                if ui.small_button("Reset").clicked() {
-                    self.app_state.kube_tree_expanded = None;
-                    let _ = self.app_state.save();
-                }
-                let state = match self.app_state.kube_tree_expanded { Some(true) => "expanded", Some(false) => "collapsed", None => "default" };
-                ui.small(egui::RichText::new(format!("tree: {}", state)).weak());
+                ui.small(egui::RichText::new("Right-click folders/files for actions").weak());
             });
-            ui.label("New file:");
-            ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.new_script_name);
-                let mut pick_kind: Option<(ScriptKind, &'static str)> = None;
-                egui::ComboBox::from_id_salt("new_kind")
-                    .selected_text("＋ New file")
-                    .show_ui(ui, |ui| {
-                        ui.label(egui::RichText::new("Server / Client").small().weak());
-                        if ui.selectable_label(false, "Server script (.js)").clicked() { pick_kind = Some((ScriptKind::Server, "main.js")); }
-                        if ui.selectable_label(false, "Client script (.js)").clicked() { pick_kind = Some((ScriptKind::Client, "main.js")); }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Startup file types").small().weak());
-                        if ui.selectable_label(false, "Startup script (main.js)").clicked() { pick_kind = Some((ScriptKind::Startup, "main.js")); }
-                        if ui.selectable_label(false, "Startup: custom item (items.js)").clicked() { pick_kind = Some((ScriptKind::Startup, "items.js")); }
-                        if ui.selectable_label(false, "Startup: custom block (blocks.js)").clicked() { pick_kind = Some((ScriptKind::Startup, "blocks.js")); }
-                        if ui.selectable_label(false, "Startup: custom fluid (fluids.js)").clicked() { pick_kind = Some((ScriptKind::Startup, "fluids.js")); }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Data / Datapack (kubejs/data)").small().weak());
-                        if ui.selectable_label(false, "Data recipe (.json)").clicked() { pick_kind = Some((ScriptKind::Data, "example.json")); }
-                        if ui.selectable_label(false, "Data loot table (.json)").clicked() { pick_kind = Some((ScriptKind::Data, "loot_table.json")); }
-                    });
-                if let Some((kind, default_name)) = pick_kind {
-                    self.new_script_kind = kind;
-                    if self.new_script_name.trim().is_empty() { self.new_script_name = default_name.to_string(); }
-                    do_create_script = true;
-                }
-            });
-            ui.small("Pick a type to create. Name is used for the file (defaults if empty).");
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
                 let filter = self.script_filter.to_lowercase();
                 let kind_filter = self.script_kind_filter.clone();
-                let mut groups: std::collections::BTreeMap<String, Vec<(usize, String)>> = std::collections::BTreeMap::new();
+                let mut tree = KubeTreeNode::default();
                 for (i, sfile) in proj.scripts.iter().enumerate() {
                     if let Some(kind) = &kind_filter {
                         if &sfile.kind != kind { continue; }
                     }
                     if !filter.is_empty() && !sfile.rel.to_lowercase().contains(&filter) { continue; }
-                    let parts: Vec<&str> = sfile.rel.split('/').collect();
-                    let group = if parts.len() > 1 { parts[..parts.len()-1].join("/") } else { "(root)".to_string() };
-                    let label = parts.last().unwrap_or(&sfile.rel.as_str()).to_string();
-                    groups.entry(group).or_default().push((i, label));
+                    let parts: Vec<&str> = sfile.rel.split('/').filter(|p| !p.is_empty()).collect();
+                    insert_kube_tree_path(&mut tree, &parts, i, &proj.root);
                 }
-                for (group, items) in groups {
-                    let header = format!("📁 {} ({})", group, items.len());
-                    let default_open = !filter.is_empty() || group.starts_with("server_scripts") || group.starts_with("startup_scripts") || group.starts_with("data");
-                    let mut ch = egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
-                        .id_salt(("kube_tree", group.as_str()))
-                        .default_open(default_open);
-                    if let Some(force) = self.app_state.kube_tree_expanded {
-                        ch = ch.open(Some(force));
+                // include empty directories so new folders show up
+                if filter.is_empty() && kind_filter.is_none() {
+                    if let Ok(walk) = walkdir::WalkDir::new(&proj.root).min_depth(1).into_iter().collect::<Result<Vec<_>, _>>() {
+                        for de in walk {
+                            if !de.file_type().is_dir() { continue; }
+                            let rel = de.path().strip_prefix(&proj.root).unwrap_or(de.path()).to_string_lossy().replace('\\', "/");
+                            let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+                            ensure_kube_dir_path(&mut tree, &parts, &proj.root);
+                        }
                     }
-                    ch.show(ui, |ui| {
-                        for (i, label) in items {
-                            let selected = self.selected_script == Some(i);
-                            let icon = config_file_icon(&label);
-                            let text = format!("{} {}", icon, label);
-                            let rich = if selected {
-                                egui::RichText::new(text).monospace().strong().color(egui::Color32::from_rgb(140, 220, 180))
-                            } else {
-                                egui::RichText::new(text).monospace()
-                            };
-                            if ui.selectable_label(selected, rich).clicked() {
-                                open_script = Some(i);
+                }
+                let bulk_action = self.kube_tree_bulk_action.take();
+                let branch_action = self.kube_tree_branch_action.take();
+
+                fn render_kube_tree_ui(
+                    ui: &mut egui::Ui,
+                    node: &KubeTreeNode,
+                    proj: &KubeJsProject,
+                    selected: Option<usize>,
+                    script_dirty: bool,
+                    open_tabs: &[OpenScriptTab],
+                    open_script: &mut Option<usize>,
+                    filter_active: bool,
+                    depth: usize,
+                    parent_id: &str,
+                    root: &PathBuf,
+                    bulk_action: Option<bool>,
+                    branch_action: &Option<(String, bool)>,
+                    actions: &mut Vec<FsTreeAction>,
+                    menu_state: &mut FsTreeMenuState,
+                ) {
+                    let mut entries: Vec<(&String, &KubeTreeNode)> = node.children.iter().collect();
+                    entries.sort_by(|a,b| {
+                        let a_dir = !a.1.children.is_empty() || a.1.dir_path.is_some();
+                        let b_dir = !b.1.children.is_empty() || b.1.dir_path.is_some();
+                        b_dir.cmp(&a_dir).then(a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                    });
+                    for (name, child) in entries {
+                        let id = format!("{}/{}", parent_id, name);
+                        let is_dir = !child.children.is_empty() || child.dir_path.is_some();
+                        if is_dir {
+                            let dir_path = child.dir_path.clone().unwrap_or_else(|| root.join(&id.trim_start_matches("kube_root/")));
+                            let header = format!("📁 {}", name);
+                            let default_open = filter_active || depth <= 1;
+                            let mut ch = egui::CollapsingHeader::new(egui::RichText::new(header).monospace())
+                                .id_salt(("kube_tree_dir", id.as_str()))
+                                .default_open(default_open);
+                            if let Some(force) = bulk_action {
+                                let cid = ui.make_persistent_id(("kube_tree_dir", id.as_str()));
+                                egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), cid, default_open).set_open(force);
+                                ch = ch.open(Some(force));
+                            }
+                            if let Some((bid, force)) = branch_action {
+                                if &id == bid || id.starts_with(&(bid.clone()+"/")) { 
+                                    let cid = ui.make_persistent_id(("kube_tree_dir", id.as_str()));
+                                    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), cid, default_open).set_open(*force);
+                                    ch = ch.open(Some(*force));
+                                }
+                            }
+                            let resp = ch.show(ui, |ui| {
+                                if menu_state.rename_path.as_ref() == Some(&dir_path) {
+                                    let is_new_folder = menu_state.new_item_dir.as_ref() == Some(&dir_path) && menu_state.new_item_is_folder;
+                                    ui.horizontal(|ui| {
+                                        ui.label(if is_new_folder { "Name folder:" } else { "Rename folder:" });
+                                        let resp = ui.text_edit_singleline(&mut menu_state.rename_text);
+                                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let old_name = dir_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                        let new_name = menu_state.rename_text.trim();
+                                        let ext_changed = !is_new_folder && std::path::Path::new(old_name).extension() != std::path::Path::new(new_name).extension();
+                                        if ext_changed {
+                                            ui.colored_label(egui::Color32::from_rgb(255, 190, 120), "Changing extension may break the file.");
+                                        }
+                                        if ui.small_button("Apply").clicked() || enter { actions.push(FsTreeAction::Rename(dir_path.clone())); }
+                                        if ui.small_button("Cancel").clicked() { menu_state.rename_path = None; menu_state.rename_text.clear(); menu_state.new_item_dir = None; }
+                                    });
+                                }
+                                render_kube_tree_ui(ui, child, proj, selected, script_dirty, open_tabs, open_script, filter_active, depth+1, &id, root, bulk_action, branch_action, actions, menu_state);
+                            });
+                            resp.header_response.context_menu(|ui| {
+                                if ui.button("New file here").clicked() { actions.push(FsTreeAction::NewFile { dir: dir_path.clone(), is_config: false }); ui.close_menu(); }
+                                if ui.button("New folder here").clicked() { actions.push(FsTreeAction::NewFolder(dir_path.clone())); ui.close_menu(); }
+                                ui.separator();
+                                if ui.button("Open folder location").clicked() { actions.push(FsTreeAction::Reveal(dir_path.clone())); ui.close_menu(); }
+                                if ui.button("Copy folder path").clicked() { actions.push(FsTreeAction::CopyPath(dir_path.clone())); ui.close_menu(); }
+                                ui.separator();
+                                if ui.button("Expand this branch").clicked() { actions.push(FsTreeAction::ExpandBranch(id.clone())); ui.close_menu(); }
+                                if ui.button("Collapse this branch").clicked() { actions.push(FsTreeAction::CollapseBranch(id.clone())); ui.close_menu(); }
+                                ui.separator();
+                                if ui.button("Rename folder...").clicked() { menu_state.rename_path = Some(dir_path.clone()); menu_state.rename_text = name.to_string(); ui.close_menu(); }
+                                if ui.button("Delete folder").clicked() { actions.push(FsTreeAction::Delete(dir_path.clone())); ui.close_menu(); }
+                            });
+                        } else if let Some(i) = child.file_idx {
+                            if let Some(sfile) = proj.scripts.get(i) {
+                                let selected_now = selected == Some(i);
+                                let icon = config_file_icon(name);
+                                let mut text = format!("{} {}", icon, name);
+                                let is_dirty = open_tabs.iter().any(|t| t.script_idx == i && t.dirty) || (selected_now && script_dirty);
+                                if is_dirty { text.push_str(" *"); }
+                                let rich = if selected_now { egui::RichText::new(text).monospace().strong().color(egui::Color32::from_rgb(140, 220, 180)) } else { egui::RichText::new(text).monospace() };
+                                let row = ui.selectable_label(selected_now, rich);
+                                if row.clicked() { *open_script = Some(i); }
+                                let path = sfile.path.clone();
+                                row.context_menu(|ui| {
+                                    if ui.button("Open").clicked() { actions.push(FsTreeAction::OpenFile(i)); ui.close_menu(); }
+                                    if ui.button("Open in external editor").clicked() { actions.push(FsTreeAction::OpenInEditor(path.clone())); ui.close_menu(); }
+                                    if ui.button("Open file location").clicked() { actions.push(FsTreeAction::Reveal(path.clone())); ui.close_menu(); }
+                                    ui.separator();
+                                    if ui.button("Rename...").clicked() { menu_state.rename_path = Some(path.clone()); menu_state.rename_text = name.to_string(); ui.close_menu(); }
+                                    if ui.button("Delete").clicked() { actions.push(FsTreeAction::Delete(path.clone())); ui.close_menu(); }
+                                    ui.separator();
+                                    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| root.clone());
+                                    if ui.button("New file here").clicked() { actions.push(FsTreeAction::NewFile { dir: parent.clone(), is_config: false }); ui.close_menu(); }
+                                    if ui.button("New folder here").clicked() { actions.push(FsTreeAction::NewFolder(parent)); ui.close_menu(); }
+                                    ui.separator();
+                                    if ui.button("Copy path").clicked() { actions.push(FsTreeAction::CopyPath(path.clone())); ui.close_menu(); }
+                                });
+                                if menu_state.rename_path.as_ref() == Some(&path) {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Rename:");
+                                        let resp = ui.text_edit_singleline(&mut menu_state.rename_text);
+                                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let old_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                        let new_name = menu_state.rename_text.trim();
+                                        let ext_changed = std::path::Path::new(old_name).extension() != std::path::Path::new(new_name).extension();
+                                        if ext_changed {
+                                            ui.colored_label(egui::Color32::from_rgb(255, 190, 120), "Changing extension may break the file.");
+                                        }
+                                        if ui.small_button("Apply").clicked() || enter { actions.push(FsTreeAction::Rename(path.clone())); }
+                                        if ui.small_button("Cancel").clicked() { menu_state.rename_path = None; menu_state.rename_text.clear(); }
+                                    });
+                                }
                             }
                         }
-                    });
+                    }
                 }
+
+                render_kube_tree_ui(ui, &tree, &proj, self.selected_script, self.script_dirty, &self.open_script_tabs, &mut open_script, !filter.is_empty(), 0, "kube_root", &proj.root, bulk_action, &branch_action, &mut fs_actions, &mut self.kube_tree_menu);
             });
         });
         }
+
+        // Handle kube file-tree context actions
+        for act in fs_actions {
+            match act {
+                FsTreeAction::OpenFile(i) => { open_script = Some(i); }
+                FsTreeAction::OpenInEditor(path) => {
+                    let cmd = self.app_state.external_editor_command.clone();
+                    match open_in_external_editor(&cmd, &path) {
+                        Ok(_) => self.status = format!("Opened in external editor: {}", path.display()),
+                        Err(e) => self.status = e,
+                    }
+                }
+                FsTreeAction::Reveal(path) => { open_file_location(&path); }
+                FsTreeAction::Rename(path) => {
+                    let new_name = self.kube_tree_menu.rename_text.trim().to_string();
+                    if self.kube_tree_menu.rename_path.as_ref() == Some(&path) && !new_name.is_empty() {
+                        if let Some(parent) = path.parent() {
+                            let dest = parent.join(&new_name);
+                            if dest.exists() {
+                                self.status = format!("Rename failed: target exists: {}", dest.display());
+                            } else {
+                                match std::fs::rename(&path, &dest) {
+                                    Ok(_) => {
+                                        self.status = format!("Renamed to {}", dest.display());
+                                        if let Some(root) = self.kube_project.as_ref().map(|p| p.root.clone()) {
+                                            self.kube_project = scan_kubejs(&root).ok();
+                                        }
+                                        self.kube_tree_menu.rename_path = None;
+                                        self.kube_tree_menu.rename_text.clear();
+                                        self.kube_tree_menu.new_item_dir = None;
+                                    }
+                                    Err(e) => self.status = format!("Rename failed: {e}"),
+                                }
+                            }
+                        }
+                    } else {
+                        self.kube_tree_menu.rename_path = Some(path.clone());
+                        self.kube_tree_menu.rename_text = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                    }
+                }
+                FsTreeAction::Delete(path) => {
+                    self.pending_delete_path = Some(path);
+                }
+                FsTreeAction::NewFile { dir, .. } => {
+                    // create immediately then rename in place
+                    let base = "new_file";
+                    let mut name = format!("{base}.js");
+                    let mut n = 2;
+                    while dir.join(&name).exists() { name = format!("{base}_{n}.js"); n += 1; }
+                    let dest = dir.join(&name);
+                    if let Some(parent) = dest.parent() { let _ = std::fs::create_dir_all(parent); }
+                    match std::fs::write(&dest, "") {
+                        Ok(_) => {
+                            self.status = format!("Created: {}", dest.display());
+                            if let Some(root) = self.kube_project.as_ref().map(|p| p.root.clone()) { self.kube_project = scan_kubejs(&root).ok(); }
+                            self.kube_tree_menu.new_item_dir = Some(dir.clone());
+                            self.kube_tree_menu.new_item_name.clear();
+                            self.kube_tree_menu.new_item_is_folder = false;
+                            self.kube_tree_menu.rename_path = Some(dest.clone());
+                            self.kube_tree_menu.rename_text = name;
+                        }
+                        Err(e) => self.status = format!("Create failed: {e}"),
+                    }
+                }
+                FsTreeAction::NewFolder(dir) => {
+                    let base = "New folder";
+                    let mut name = base.to_string();
+                    let mut n = 2;
+                    while dir.join(&name).exists() { name = format!("{base} {n}"); n += 1; }
+                    let dest = dir.join(&name);
+                    match std::fs::create_dir_all(&dest) {
+                        Ok(_) => {
+                            self.status = format!("Created folder: {}", dest.display());
+                            if let Some(root) = self.kube_project.as_ref().map(|p| p.root.clone()) { self.kube_project = scan_kubejs(&root).ok(); }
+                            self.kube_tree_menu.new_item_dir = Some(dir.clone());
+                            self.kube_tree_menu.new_item_name.clear();
+                            self.kube_tree_menu.new_item_is_folder = true;
+                            self.kube_tree_menu.rename_path = Some(dest.clone());
+                            self.kube_tree_menu.rename_text = name;
+                            self.kube_tree_branch_action = None;
+                            self.kube_tree_bulk_action = None;
+                        }
+                        Err(e) => self.status = format!("Create folder failed: {e}"),
+                    }
+                }
+                FsTreeAction::CopyPath(path) => { ui.ctx().copy_text(path.display().to_string()); self.status = "Copied path.".into(); }
+                FsTreeAction::ExpandBranch(id) => { self.kube_tree_branch_action = Some((id, true)); }
+                FsTreeAction::CollapseBranch(id) => { self.kube_tree_branch_action = Some((id, false)); }
+            }
+        }
+
+        // (inline rename handled in tree rows)
 
         if do_create_script {
             self.create_new_script();
@@ -3075,7 +4372,24 @@ impl PackBenchApp {
 
                 let history_label = if self.ui.kube_history { "Hide History" } else { "History" };
                 if ui.button(history_label).clicked() { self.ui.kube_history = !self.ui.kube_history; }
+                let find_label = if self.kube_show_find_replace { "Hide Find" } else { "Find/Replace" };
+                if ui.button(find_label).clicked() { self.kube_show_find_replace = !self.kube_show_find_replace; }
+                if ui.button("Format (Prettier)").clicked() { self.kube_format_with_prettier(); }
             });
+
+            if self.kube_show_find_replace {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Find:");
+                        ui.add(egui::TextEdit::singleline(&mut self.kube_find_query).desired_width(180.0));
+                        ui.label("Replace:");
+                        ui.add(egui::TextEdit::singleline(&mut self.kube_replace_query).desired_width(180.0));
+                        if ui.button("Find next").clicked() { self.kube_find_next(); }
+                        if ui.button("Replace").clicked() { self.kube_replace_one(); }
+                        if ui.button("Replace all").clicked() { self.kube_replace_all(); }
+                    });
+                });
+            }
 
             if self.ui.kube_checker {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -3114,7 +4428,7 @@ impl PackBenchApp {
             if self.ui.kube_editor {
                 self.ui_kubejs_code_editor(ui, &selected_name, &diagnostics);
             } else {
-                ui.label("Code editor hidden (enable in ⚙ View).");
+                ui.label("Code editor hidden.");
             }
         });
     }
@@ -3190,10 +4504,169 @@ impl PackBenchApp {
             .with_numlines(true)
             .vscroll(true);
         editor = editor.desired_width(f32::INFINITY);
+        let err_lines: Vec<usize> = _diagnostics.iter().filter(|d| d.level == "error" && d.line > 0).map(|d| d.line).collect();
+        let warn_lines: Vec<usize> = _diagnostics.iter().filter(|d| d.level == "warn" && d.line > 0).map(|d| d.line).collect();
+        editor = editor.error_lines(err_lines);
+        editor = editor.warn_lines(warn_lines);
 
         let output = editor.show(ui, &mut self.script_text);
         let editor_rect = output.response.rect;
         let cursor_idx = output.cursor_range.map(|c| c.primary.ccursor.index.min(self.script_text.chars().count()));
+
+        // Keyboard shortcuts (VS Code-like) for KubeJS editor
+        if output.response.has_focus() {
+            let kb = self.app_state.keybinds.clone();
+            let sel = output.cursor_range
+                .map(|r| {
+                    let a = r.primary.ccursor.index;
+                    let b = r.secondary.ccursor.index;
+                    (a.min(b), a.max(b))
+                })
+                .or_else(|| cursor_idx.map(|c| (c, c)))
+                .unwrap_or((0usize, 0usize));
+
+            let mut handled = true;
+            if keybind_pressed(ui, &kb.save) {
+                self.save_current_script();
+            } else if keybind_pressed(ui, &kb.find) {
+                self.kube_show_find_replace = true;
+                self.status = "Find: use the Find/Replace bar below the editor.".into();
+            } else if keybind_pressed(ui, &kb.replace) {
+                self.kube_show_find_replace = true;
+                self.status = "Replace: use the Find/Replace bar below the editor.".into();
+            } else if keybind_pressed(ui, &kb.undo) {
+                self.kube_undo_action();
+            } else if keybind_pressed(ui, &kb.redo) {
+                self.kube_redo_action();
+            } else if keybind_pressed(ui, &kb.toggle_comment) {
+                let path = self.selected_script_path();
+                let prefix = comment_prefix_for_path(path.as_deref());
+                self.kube_push_undo("Toggle line comment");
+                let (new_text, ns, ne) = toggle_line_comments(&self.script_text, sel.0, sel.1, prefix);
+                self.script_text = new_text;
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+                self.status = "Toggled line comment.".into();
+            } else if keybind_pressed(ui, &kb.insert_line_below) {
+                let cur = sel.1.min(self.script_text.chars().count());
+                let cur_b = char_to_byte_idx(&self.script_text, cur);
+                let line_end = self.script_text[cur_b..].find('\n').map(|i| cur_b + i).unwrap_or(self.script_text.len());
+                self.kube_push_undo("Insert line below");
+                self.script_text.insert(line_end, '\n');
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+            } else if keybind_pressed(ui, &kb.insert_line_above) {
+                let cur = sel.0.min(self.script_text.chars().count());
+                let cur_b = char_to_byte_idx(&self.script_text, cur);
+                let line_start = self.script_text[..cur_b].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                self.kube_push_undo("Insert line above");
+                self.script_text.insert_str(line_start, "\n");
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+            } else if keybind_pressed(ui, &kb.delete_line) {
+                self.kube_push_undo("Delete line");
+                let (new_text, ns, ne) = delete_selected_lines(&self.script_text, sel.0, sel.1);
+                self.script_text = new_text;
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+            } else if keybind_pressed(ui, &kb.duplicate_line_down) {
+                self.kube_push_undo("Duplicate line/selection");
+                let (new_text, ns, ne) = duplicate_line_or_selection(&self.script_text, sel.0, sel.1);
+                self.script_text = new_text;
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+            } else if keybind_pressed(ui, &kb.duplicate_line_up) {
+                // duplicate then keep original selection position (simple: same as down for now)
+                self.kube_push_undo("Duplicate line/selection up");
+                let (new_text, ns, ne) = duplicate_line_or_selection(&self.script_text, sel.0, sel.1);
+                self.script_text = new_text;
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+            } else if keybind_pressed(ui, &kb.move_line_up) {
+                self.kube_push_undo("Move line up");
+                let (new_text, ns, ne) = move_lines(&self.script_text, sel.0, sel.1, true);
+                self.script_text = new_text;
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+            } else if keybind_pressed(ui, &kb.move_line_down) {
+                self.kube_push_undo("Move line down");
+                let (new_text, ns, ne) = move_lines(&self.script_text, sel.0, sel.1, false);
+                self.script_text = new_text;
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+            } else if keybind_pressed(ui, &kb.select_line) {
+                let (ns, ne) = select_current_line(&self.script_text, sel.1);
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+            } else if keybind_pressed(ui, &kb.format) {
+                self.kube_format_with_prettier();
+            } else if keybind_pressed(ui, &kb.go_to_line) {
+                self.status = "Go to line: use the Find bar and type line content (line jump prompt not implemented yet).".into();
+            } else if keybind_pressed(ui, &kb.focus_file_filter) {
+                self.status = "Tip: click the file filter box (Ctrl+P binding reserved).".into();
+            } else if keybind_pressed(ui, &kb.close_tab) {
+                if let Some(idx) = self.selected_script { self.kube_close_tab(idx); }
+            } else if keybind_pressed(ui, &kb.outdent) {
+                self.kube_push_undo("Outdent selection");
+                let (new_text, ns, ne) = indent_lines(&self.script_text, sel.0, sel.1, true);
+                self.script_text = new_text;
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+            } else if keybind_pressed(ui, &kb.indent) && (sel.0 != sel.1 || ui.input(|i| i.modifiers.shift)) {
+                // Indent selection/multiline; plain Tab with no selection keeps default behavior
+                self.kube_push_undo("Indent selection");
+                let (new_text, ns, ne) = indent_lines(&self.script_text, sel.0, sel.1, false);
+                self.script_text = new_text;
+                self.script_dirty = true;
+                self.kube_sync_snapshot_baseline();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), output.response.id) {
+                    let cc = egui::text::CCursorRange::two(egui::text::CCursor::new(ns), egui::text::CCursor::new(ne));
+                    state.cursor.set_char_range(Some(cc));
+                    state.store(ui.ctx(), output.response.id);
+                }
+            } else {
+                handled = false;
+            }
+            let _ = handled;
+        }
 
         if output.response.changed() {
             let now = std::time::Instant::now();
@@ -3418,14 +4891,6 @@ impl PackBenchApp {
             let code_label = if self.show_code_editor { "Hide code panel" } else { "Show code panel" };
             if ui.button(code_label).clicked() { self.show_code_editor = !self.show_code_editor; }
             ui.checkbox(&mut self.show_quest_map, "Show map");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("quests_view").selected_text("⚙ View").show_ui(ui, |ui| {
-                    ui.checkbox(&mut self.ui.quests_browser, "Quest browser");
-                    ui.checkbox(&mut self.ui.quests_editor, "Editor/details panel");
-                    ui.checkbox(&mut self.ui.quests_assets, "Quest assets panel");
-                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
-                });
-            });
         });
         ui.separator();
 
@@ -3582,7 +5047,7 @@ impl PackBenchApp {
             if self.ui.quests_assets {
                 self.ui_quest_assets_panel(ui);
             } else {
-                ui.small("Quest assets panel hidden (enable in ⚙ View).");
+                ui.small("Quest assets panel hidden.");
             }
         });
         }
@@ -4844,13 +6309,6 @@ impl PackBenchApp {
                 self.status = self.mod_scan_status.clone();
             }
             ui.checkbox(&mut self.show_jars, "Show jars table");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("mods_view").selected_text("⚙ View").show_ui(ui, |ui| {
-                    ui.checkbox(&mut self.ui.mods_browser, "Mods table");
-                    ui.checkbox(&mut self.ui.mods_jars, "Jar details table");
-                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
-                });
-            });
         });
         if !self.mod_scan_status.is_empty() {
             ui.small(&self.mod_scan_status);
@@ -4878,7 +6336,7 @@ impl PackBenchApp {
         egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
             if !self.show_jars {
                 if !self.ui.mods_browser {
-                    ui.label("Mods table hidden (enable in ⚙ View).");
+                    ui.label("Mods table hidden.");
                 } else {
                 ui.label("Mod index (merged from modlist.html + jar metadata). Click a row's Details to inspect items/blocks/fluids/textures.");
                 ui.add_space(4.0);
@@ -4906,7 +6364,7 @@ impl PackBenchApp {
                 }
             } else {
                 if !self.ui.mods_jars {
-                    ui.label("Jar details hidden (enable in ⚙ View).");
+                    ui.label("Jar details hidden.");
                 } else {
                 ui.label("Scanned jar metadata (from mods/*.jar) — mod IDs help map items/icons to mods:");
                 ui.add_space(4.0);
@@ -5070,12 +6528,6 @@ impl PackBenchApp {
             let total_items: usize = self.mod_index.items_by_mod.values().map(|s| s.len()).sum();
             ui.label(format!("{} mods/namespaces, {} item IDs discovered from kubejs assets/scripts", self.mod_index.mods.len(), total_items));
             ui.checkbox(&mut self.group_by_namespace, "Group by namespace");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("items_view").selected_text("⚙ View").show_ui(ui, |ui| {
-                    ui.checkbox(&mut self.ui.items_browser, "Items browser");
-                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
-                });
-            });
         });
         ui.separator();
 
@@ -5108,75 +6560,310 @@ impl PackBenchApp {
         });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Filter items:");
-                ui.text_edit_singleline(&mut self.item_filter);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Search (JEI-style):");
+                let search_resp = ui.add(egui::TextEdit::singleline(&mut self.item_filter).desired_width(320.0).hint_text("@mod  $tag/name  item_id  or plain text"));
+                if ui.small_button("x").clicked() { self.item_filter.clear(); }
                 if let Some(sel) = &self.selected_mod_id {
+                    ui.separator();
                     ui.label(format!("Group: {}", sel));
                     if ui.button("Clear group").clicked() { self.selected_mod_id = None; self.selected_mod_namespace = None; }
                 }
+                ui.separator();
+                ui.label("Scale");
+                ui.add(egui::Slider::new(&mut self.item_grid_scale, 0.75..=1.6).show_value(false));
             });
+            ui.small("Search filters the grid live (name, namespace/id). Use the left group list to narrow by mod/namespace.");
             ui.separator();
 
-            let filter = self.item_filter.to_lowercase();
-            let show_mods: Vec<String> = if let Some(sel) = &self.selected_mod_namespace.as_ref().or(self.selected_mod_id.as_ref()) {
-                vec![sel.to_string()]
+            let filter = self.item_filter.trim().to_lowercase();
+            let selected_ns = self.selected_mod_namespace.as_ref().or(self.selected_mod_id.as_ref()).cloned();
+            let show_mods: Vec<String> = if let Some(sel) = &selected_ns {
+                vec![sel.clone()]
             } else {
                 mod_ids.clone()
             };
 
-            egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
-                for ns in &show_mods {
+            let total_mod_items: usize = self.mod_index.items_by_mod.values().map(|s| s.len()).sum();
+            let cache_key = format!("v2\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", filter, selected_ns.as_deref().unwrap_or(""), self.mod_index.mods.len(), total_mod_items);
+            if cache_key != self.items_cache_key {
+                let mut items_flat: Vec<(String, String, String)> = Vec::new(); // (id, name, ns)
+                let (mode, needle) = if let Some(rest) = filter.strip_prefix('@') { ("ns", rest.trim().to_string()) }
+                    else if let Some(rest) = filter.strip_prefix('$') { ("name", rest.trim().to_string()) }
+                    else { ("any", filter.clone()) };
+                let needle = needle.trim().to_string();
+
+                fn humanize_item_name(id: &str) -> String {
+                    let tail = id.split(':').nth(1).unwrap_or(id);
+                    let tail = tail.rsplit('/').next().unwrap_or(tail);
+                    tail.split(['_', '-', '.'])
+                        .filter(|p| !p.is_empty())
+                        .map(|p| {
+                            let mut chars = p.chars();
+                            match chars.next() {
+                                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str().replace('_', " ")),
+                                None => String::new(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+                fn ns_sort_key(ns: &str) -> (u8, String) {
+                    let l = ns.to_lowercase();
+                    let rank = if l == "minecraft" { 0 } else { 1 };
+                    (rank, l)
+                }
+                fn is_registry_like_id(id: &str) -> bool {
+                    // Real item/block/fluid ids are namespace:path (no slashes). Nested model/texture paths contain '/'.
+                    let Some((ns, path)) = id.split_once(':') else { return false; };
+                    !ns.is_empty() && !path.is_empty() && !path.contains('/') && !path.contains('\\')
+                }
+                fn kind_rank(id: &str) -> u8 {
+                    let l = id.to_lowercase();
+                    if l.contains("fluid") || (l.contains("bucket") && (l.contains("molten") || l.contains("fluid"))) { 2 }
+                    else { 0 } // items/blocks together; texture/model can't distinguish perfectly here
+                }
+
+                // collect namespaces in desired order (vanilla first, then mods)
+                let mut ns_order: Vec<String> = show_mods.clone();
+                ns_order.sort_by(|a, b| ns_sort_key(a).cmp(&ns_sort_key(b)).then(a.to_lowercase().cmp(&b.to_lowercase())));
+                // if "All" view (no selected ns), keep vanilla-first ordering; selected ns is already single
+                for ns in &ns_order {
                     let mut items = self.mod_index.items_for_mod(ns);
-                    if !filter.is_empty() {
+                    // Hide internal model/texture path IDs from the JEI grid (they cause weird duplicates/gaps).
+                    items.retain(|id| is_registry_like_id(id));
+                    if !needle.is_empty() {
+                        let ns_l = ns.to_lowercase();
                         items.retain(|id| {
-                            let name = self.mod_index.item_names.get(id).cloned().unwrap_or_default().to_lowercase();
-                            id.to_lowercase().contains(&filter) || name.contains(&filter)
+                            let name_l = self.mod_index.item_names.get(id).map(|s| s.to_lowercase()).unwrap_or_default();
+                            let idl = id.to_lowercase();
+                            match mode {
+                                "ns" => ns_l.contains(&needle) || idl.starts_with(&format!("{}:", needle)) || idl.contains(&needle),
+                                "name" => name_l.contains(&needle),
+                                _ => idl.contains(&needle) || name_l.contains(&needle) || ns_l.contains(&needle),
+                            }
                         });
                     }
-                    if items.is_empty() { continue; }
-
-                    if self.group_by_namespace {
-                        let header = if let Some(rec) = self.mod_index.by_mod_id.get(&ns.to_lowercase()).and_then(|i| self.mod_index.mods.get(*i)) {
-                            format!("{}  [{}]  ({} items)", rec.name, ns, items.len())
+                    let mut rows: Vec<(String, String, String)> = items.into_iter().map(|id| {
+                        let name = self.mod_index.item_names.get(&id).cloned().unwrap_or_else(|| humanize_item_name(&id));
+                        (id, name, ns.clone())
+                    }).collect();
+                    // Collapse stage/age variants to final stage only (e.g. crop_stage_0..3 -> crop_stage_3)
+                    let mut stage_best: std::collections::BTreeMap<String, (i32, (String, String, String))> = std::collections::BTreeMap::new();
+                    let mut non_stage: Vec<(String, String, String)> = Vec::new();
+                    for row in rows {
+                        let (base, stage) = stage_base_id(&row.0);
+                        if let Some(n) = stage {
+                            match stage_best.get(&base) {
+                                Some((cur, _)) if *cur >= n => {}
+                                _ => { stage_best.insert(base, (n, row)); }
+                            }
                         } else {
-                            format!("{}  ({} items)", ns, items.len())
-                        };
-                        ui.collapsing(header, |ui| {
-                            egui::Grid::new(format!("items_grid_{}", ns)).striped(true).min_col_width(80.0).show(ui, |ui| {
-                                ui.strong("Item ID"); ui.strong("Name (lang)"); ui.strong("Asset"); ui.end_row();
-                                for id in &items {
-                                    ui.monospace(id);
-                                    ui.label(self.mod_index.item_names.get(id).cloned().unwrap_or_else(|| "-".into()));
-                                    if let Some(paths) = self.mod_index.item_assets.get(id) {
-                                        if let Some(p) = paths.first() {
-                                            ui.label(p.file_name().and_then(|s| s.to_str()).unwrap_or("texture"));
-                                        } else { ui.label("-"); }
-                                    } else { ui.label("-"); }
-                                    ui.end_row();
-                                }
-                            });
-                        });
-                    } else {
-                        for id in &items {
-                            let name = self.mod_index.item_names.get(id).cloned().unwrap_or_default();
-                            ui.label(format!("{}{}", id, if name.is_empty() { String::new() } else { format!("  —  {}", name) }));
+                            non_stage.push(row);
                         }
                     }
+                    rows = non_stage;
+                    rows.extend(stage_best.into_values().map(|(_, r)| r));
+                    rows.sort_by(|a, b| {
+                        kind_rank(&a.0).cmp(&kind_rank(&b.0))
+                            .then(a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                            .then(a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                    });
+                    items_flat.extend(rows);
+                    if items_flat.len() >= 4000 { items_flat.truncate(4000); break; } // hard cap for UI responsiveness
                 }
-                if show_mods.is_empty() {
-                    ui.label("No item data indexed. Items are discovered from kubejs scripts, lang files, and kubejs/assets textures/models.");
-                }
-            });
+                self.items_cache = items_flat;
+                self.items_cache_key = cache_key;
+            }
+            let items_flat = &self.items_cache;
 
-            ui.separator();
-            ui.collapsing("How item grouping works", |ui| {
-                ui.label("• Scans kubejs scripts for `namespace:item_id` references.");
-                ui.label("• Reads `kubejs/assets/*/lang/en_us.json` for display names.");
-                ui.label("• Scans `kubejs/assets/<ns>/textures/item|block/*.png` and models for asset-backed items.");
-                ui.label("• Groups by namespace/mod id and links to mod metadata from modlist/jars when available.");
-                ui.label("• ProbeJS dumps (when present) can be added next for full registry/type coverage.");
+            let total = items_flat.len();
+            ui.horizontal(|ui| {
+                ui.small(format!("{} item(s) shown{}", total, if total >= 5000 { " (capped)" } else { "" }));
             });
+            ui.add_space(4.0);
+
+            let asset_roots = self.modpack.as_ref().map(|m| m.asset_roots.clone()).unwrap_or_default();
+            let avail = (ui.available_width() - 20.0).max(120.0); // reserve scrollbar gutter
+            let target_cell = (150.0 * self.item_grid_scale).clamp(128.0, 210.0);
+            let gap = 12.0f32;
+            let mut cols = (((avail + gap) / (target_cell + gap)).floor() as usize).max(1);
+            // Fill width by distributing extra space into cell width.
+            let mut cell_w = ((avail - ((cols.saturating_sub(1)) as f32 * gap)) / cols as f32).max(110.0);
+            if cols > 1 && (cols as f32 * cell_w + (cols - 1) as f32 * gap) > avail + 0.5 {
+                cols -= 1;
+                cell_w = ((avail - ((cols.saturating_sub(1)) as f32 * gap)) / cols as f32).max(110.0);
+            }
+            let icon_sz = (cell_w * 0.40).clamp(40.0, 72.0);
+
+            if total == 0 {
+                ui.label("No items match. Try a different search, clear the group, or rescan mod assets.");
+            } else {
+                let row_h = (icon_sz + 78.0).max(136.0); // taller rows so names are readable
+                let total_rows = (total + cols - 1) / cols;
+                egui::ScrollArea::vertical().id_salt("items_jei_grid_scroll").auto_shrink([false, false]).show_rows(ui, row_h, total_rows, |ui, row_range| {
+                    for row in row_range {
+                        let start = row * cols;
+                        let end = (start + cols).min(total);
+                        let row_width = cols as f32 * cell_w + (cols.saturating_sub(1)) as f32 * gap;
+                        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(row_width.max(avail), row_h), egui::Sense::hover());
+                        for idx in start..end {
+                            let col = idx - start;
+                            let x = row_rect.left() + col as f32 * (cell_w + gap);
+                            let slot_rect = egui::Rect::from_min_size(egui::pos2(x, row_rect.top()), egui::vec2(cell_w, row_h - 6.0));
+                            let slot_resp = ui.interact(slot_rect, ui.id().with(("jei_slot", row, col, idx)), egui::Sense::click());
+
+                            let (id, name, ns_name) = &items_flat[idx];
+                            let show_name = if name.is_empty() {
+                                let tail = id.split(':').nth(1).unwrap_or(id);
+                                tail.rsplit('/').next().unwrap_or(tail).replace('_', " ")
+                            } else { name.clone() };
+                            let tooltip = if name.is_empty() { format!("{}\n[{}]", id, ns_name) } else { format!("{}\n{}\n[{}]", name, id, ns_name) };
+
+                            let painter = ui.painter_at(slot_rect);
+                            let bg = if slot_resp.hovered() { egui::Color32::from_rgb(55, 60, 72) } else { egui::Color32::from_rgb(38, 42, 50) };
+                            let border = if slot_resp.hovered() { egui::Color32::from_rgb(120, 170, 255) } else { egui::Color32::from_rgb(70, 76, 88) };
+                            painter.rect_filled(slot_rect, 4.0, bg);
+                            painter.rect_stroke(slot_rect, 4.0, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+
+                            // icon area
+                            let icon_rect = egui::Rect::from_center_size(
+                                egui::pos2(slot_rect.center().x, slot_rect.top() + 12.0 + icon_sz * 0.5),
+                                egui::vec2(icon_sz, icon_sz),
+                            );
+                            painter.rect_filled(icon_rect.expand(3.0), 3.0, egui::Color32::from_rgb(28, 31, 38));
+
+                            let mut drew = false;
+                            if let Some(cached) = self.icon_texture_cache.get(id).cloned() {
+                                if let Some(icon_path) = cached {
+                                    let uri = format!("file://{}", icon_path.display());
+                                    let img = egui::Image::new(uri).texture_options(egui::TextureOptions::NEAREST).fit_to_exact_size(egui::vec2(icon_sz, icon_sz));
+                                    ui.put(icon_rect, img);
+                                    drew = true;
+                                }
+                            } else if let Some(paths) = self.mod_index.item_assets.get(id) {
+                                if let Some(p) = pick_best_item_texture(paths, id).or_else(|| paths.first().cloned()) {
+                                    self.icon_texture_cache.insert(id.clone(), Some(p.clone()));
+                                    let uri = format!("file://{}", p.display());
+                                    let img = egui::Image::new(uri).texture_options(egui::TextureOptions::NEAREST).fit_to_exact_size(egui::vec2(icon_sz, icon_sz));
+                                    ui.put(icon_rect, img);
+                                    drew = true;
+                                } else {
+                                    self.icon_texture_cache.insert(id.clone(), None);
+                                }
+                            } else {
+                                self.icon_texture_cache.insert(id.clone(), None);
+                            }
+                            if !drew {
+                                draw_missing_mc_texture(ui.painter(), icon_rect);
+                            }
+
+                            // label (wrapped/clipped inside slot; max ~2 lines)
+                            let label_rect = egui::Rect::from_min_max(
+                                egui::pos2(slot_rect.left() + 6.0, icon_rect.bottom() + 8.0),
+                                egui::pos2(slot_rect.right() - 6.0, slot_rect.bottom() - 6.0),
+                            );
+                            let font = egui::FontId::proportional(12.5);
+                            let color = egui::Color32::from_rgb(230, 233, 240);
+                            let wrap_width = label_rect.width().max(10.0);
+                            let galley = ui.painter().layout(show_name.clone(), font.clone(), color, wrap_width);
+                            let max_h = label_rect.height().min(38.0);
+                            let draw_rect = egui::Rect::from_min_max(label_rect.min, egui::pos2(label_rect.max.x, label_rect.min.y + max_h));
+                            ui.painter().with_clip_rect(draw_rect).galley(label_rect.min, galley, color);
+
+                            if slot_resp.clicked() {
+                                self.selected_item_popup = Some(id.clone());
+                            }
+                            slot_resp.on_hover_text(tooltip);
+                        }
+                    }
+                });
+            }
+
+            // Item details popup
+            if let Some(item_id) = self.selected_item_popup.clone() {
+                let mut open = true;
+                let name = self.mod_index.item_names.get(&item_id).cloned().unwrap_or_else(|| {
+                    item_id.split(':').nth(1).unwrap_or(&item_id).replace('_', " ")
+                });
+                let ns = item_id.split(':').next().unwrap_or("").to_string();
+                let textures = self.mod_index.item_assets.get(&item_id).cloned().unwrap_or_default();
+                let mut tags: Vec<String> = Vec::new(); // placeholder until tag index exists
+                egui::Window::new("Item details")
+                    .open(&mut open)
+                    .resizable(true)
+                    .default_width(560.0)
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong("Name:");
+                            ui.label(&name);
+                            if ui.small_button("Copy").clicked() { ui.ctx().copy_text(name.clone()); }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong("ID:");
+                            ui.monospace(&item_id);
+                            if ui.small_button("Copy ID").clicked() { ui.ctx().copy_text(item_id.clone()); }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong("Namespace:");
+                            ui.monospace(&ns);
+                            if !ns.is_empty() && ui.small_button("Copy namespace").clicked() { ui.ctx().copy_text(ns.clone()); }
+                        });
+                        let mod_name = self.mod_index.by_mod_id.get(&ns.to_lowercase())
+                            .and_then(|i| self.mod_index.mods.get(*i))
+                            .map(|m| m.name.clone())
+                            .unwrap_or_else(|| ns.clone());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong("Mod/Group:");
+                            ui.label(mod_name);
+                        });
+                        ui.separator();
+                        ui.label(egui::RichText::new("Texture paths").strong());
+                        if textures.is_empty() {
+                            ui.small("No indexed texture paths for this item. (Missing texture shown in grid.)");
+                        } else {
+                            egui::ScrollArea::vertical().id_salt("item_popup_textures").max_height(160.0).show(ui, |ui| {
+                                for p in &textures {
+                                    let s = p.display().to_string();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.monospace(&s);
+                                        if ui.small_button("Copy").clicked() { ui.ctx().copy_text(s.clone()); }
+                                        if ui.small_button("Open location").clicked() { open_file_location(p); }
+                                    });
+                                }
+                            });
+                            if let Some(first) = textures.first() {
+                                if ui.button("Copy first texture path").clicked() {
+                                    ui.ctx().copy_text(first.display().to_string());
+                                }
+                            }
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Tags").strong());
+                        if tags.is_empty() {
+                            ui.small("No tag index for this item yet (scan support can be added).");
+                        } else {
+                            for t in &tags {
+                                ui.horizontal(|ui| {
+                                    ui.monospace(t);
+                                    if ui.small_button("Copy").clicked() { ui.ctx().copy_text(t.clone()); }
+                                });
+                            }
+                        }
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Copy /give style id").clicked() {
+                                ui.ctx().copy_text(item_id.clone());
+                                self.status = format!("Copied item ID: {}", item_id);
+                            }
+                            if ui.button("Copy KubeJS string").clicked() {
+                                ui.ctx().copy_text(format!("'{}'", item_id));
+                                self.status = "Copied KubeJS item string.".into();
+                            }
+                        });
+                    });
+                if !open { self.selected_item_popup = None; }
+            }
         });
     }
 }
@@ -5912,14 +7599,6 @@ impl PackBenchApp {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Pack Tools");
             ui.label("FancyMenu, Simple Discord Rich Presence, BisectHosting");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("pack_tools_view").selected_text("⚙ View").show_ui(ui, |ui| {
-                    ui.checkbox(&mut self.ui.pack_bisect, "BisectHosting");
-                    ui.checkbox(&mut self.ui.pack_sdrp, "Simple Discord Rich Presence");
-                    ui.checkbox(&mut self.ui.pack_fancymenu, "FancyMenu");
-                    if ui.button("Show all").clicked() { self.ui = UiVisibility::default_on(); }
-                });
-            });
         });
         ui.small("Quick editors for FancyMenu, Simple Discord Rich Presence, and BisectHosting server integration.");
         if !self.pack_tool_status.is_empty() {
@@ -6210,4 +7889,19 @@ fn default_sdrp_config() -> &'static str {
 }
 "#
 }
+
+impl PackBenchApp {
+    fn ui_panel_size(&self, key: &str, default: f32) -> f32 {
+        self.app_state.ui_panel_sizes.get(key).copied().unwrap_or(default).clamp(120.0, 1200.0)
+    }
+
+    fn remember_ui_panel_size(&mut self, key: &str, width: f32) {
+        if !width.is_finite() || width <= 0.0 { return; }
+        let prev = self.app_state.ui_panel_sizes.get(key).copied();
+        if prev.map(|p| (p - width).abs() < 1.0).unwrap_or(false) { return; }
+        self.app_state.ui_panel_sizes.insert(key.to_string(), width);
+        let _ = self.app_state.save();
+    }
+}
+
 

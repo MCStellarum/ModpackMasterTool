@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub struct SavedInstance {
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub icon_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -40,9 +42,16 @@ impl InstanceLibrary {
         let norm = normalize_path(&path);
         if let Some(existing) = self.saved.iter_mut().find(|s| normalize_path(&s.path) == norm) {
             existing.name = name;
+            if existing.icon_path.is_none() {
+                existing.icon_path = instance_icon_or_launcher(Path::new(&path)).map(|p| p.display().to_string());
+            }
             return false;
         }
-        self.saved.push(SavedInstance { name, path });
+        self.saved.push(SavedInstance {
+            name,
+            icon_path: instance_icon_or_launcher(Path::new(&path)).map(|p| p.display().to_string()),
+            path,
+        });
         true
     }
 
@@ -80,6 +89,7 @@ pub fn scan_folder(folder: &str) -> Vec<SavedInstance> {
             out.push(SavedInstance {
                 name,
                 path: path.display().to_string(),
+                icon_path: instance_icon_or_launcher(&path).map(|p| p.display().to_string()),
             });
         }
     }
@@ -210,6 +220,90 @@ pub fn instance_name(path: &Path) -> String {
         .to_string()
 }
 
+pub fn instance_icon_path(path: &Path) -> Option<PathBuf> {
+    // CurseForge: minecraftinstance.json can reference thumbnail/profile image paths
+    let cf = path.join("minecraftinstance.json");
+    if let Ok(text) = std::fs::read_to_string(&cf) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            for key in ["profileImagePath", "thumbnailUrl", "iconPath"] {
+                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                    let s = s.trim();
+                    if s.is_empty() { continue; }
+                    let p = PathBuf::from(s);
+                    let cand = if p.is_absolute() { p } else { path.join(s) };
+                    if cand.is_file() { return Some(cand); }
+                }
+            }
+        }
+    }
+
+    // Prism/MultiMC: instance.cfg iconKey + common icon files
+    let cfg = path.join("instance.cfg");
+    if let Ok(text) = std::fs::read_to_string(&cfg) {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("iconKey=") {
+                let key = rest.trim();
+                if !key.is_empty() {
+                    for ext in ["png", "jpg", "jpeg", "webp"] {
+                        let cand = path.join(format!("{key}.{ext}"));
+                        if cand.is_file() { return Some(cand); }
+                        let cand = path.join(".minecraft").join(format!("{key}.{ext}"));
+                        if cand.is_file() { return Some(cand); }
+                    }
+                    // Prism launcher icon theme cache (best-effort)
+                    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                        let prism_icons = home.join(".local/share/PrismLauncher/icons");
+                        for ext in ["png", "jpg", "jpeg", "webp", "svg"] {
+                            let cand = prism_icons.join(format!("{key}.{ext}"));
+                            if cand.is_file() { return Some(cand); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for name in [
+        "icon.png", "icon.jpg", "icon.jpeg", "icon.webp",
+        "profile.png", "profile.jpg", "profileImage.png",
+        "thumbnail.png", "thumbnail.jpg", "pack.png", "logo.png",
+        "minecraft/icon.png", "minecraft/icon.jpg", ".minecraft/icon.png",
+    ] {
+        let cand = path.join(name);
+        if cand.is_file() { return Some(cand); }
+    }
+    None
+}
+
+fn launcher_icon_for_path(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy().to_lowercase();
+    let candidates: &[(&str, &[&str])] = &[
+        ("prism", &["/usr/share/icons/hicolor/256x256/apps/org.prismlauncher.PrismLauncher.png", "/usr/share/icons/hicolor/128x128/apps/org.prismlauncher.PrismLauncher.png", "/usr/share/pixmaps/org.prismlauncher.PrismLauncher.png"]),
+        ("modrinth", &["/usr/share/icons/hicolor/256x256@2/apps/modrinth-app.png", "/usr/share/icons/hicolor/128x128/apps/modrinth-app.png", "/usr/share/pixmaps/modrinth-app.png"]),
+        ("curseforge", &["/usr/share/icons/hicolor/256x256/apps/curseforge.png", "/usr/share/icons/hicolor/128x128/apps/curseforge.png", "/usr/share/pixmaps/curseforge.png"]),
+        ("multimc", &["/usr/share/icons/hicolor/256x256/apps/multimc.png", "/usr/share/icons/hicolor/scalable/apps/org.multimc.MultiMC.svg", "/usr/share/pixmaps/multimc.png"]),
+        ("atlauncher", &["/usr/share/icons/hicolor/256x256/apps/atlauncher.png", "/usr/share/pixmaps/atlauncher.png"]),
+    ];
+    for (needle, paths) in candidates {
+        if s.contains(needle) {
+            for p in *paths {
+                let pb = PathBuf::from(p);
+                if pb.is_file() { return Some(pb); }
+            }
+        }
+    }
+    // generic fallback
+    for p in ["/usr/share/icons/hicolor/256x256/apps/minecraft-launcher.png", "/usr/share/pixmaps/minecraft-launcher.png"] {
+        let pb = PathBuf::from(p);
+        if pb.is_file() { return Some(pb); }
+    }
+    None
+}
+
+pub fn instance_icon_or_launcher(path: &Path) -> Option<PathBuf> {
+    instance_icon_path(path).or_else(|| launcher_icon_for_path(path))
+}
+
 fn config_file() -> Option<PathBuf> {
     config_dir().map(|p| p.join("instances.json"))
 }
@@ -299,10 +393,80 @@ pub struct AppState {
     /// KubeJS file tree expand/collapse state: None=default behavior, Some(true)=all expanded, Some(false)=all collapsed
     #[serde(default)]
     pub kube_tree_expanded: Option<bool>,
+    /// Configs file tree expand/collapse state: None=default behavior, Some(true)=all expanded, Some(false)=all collapsed
+    #[serde(default)]
+    pub config_tree_expanded: Option<bool>,
+    /// Left nav sidebar expanded (show labels)
+    #[serde(default)]
+    pub sidebar_expanded: bool,
+    /// Expand sidebar on hover over the collapsed strip
+    #[serde(default = "default_true")]
+    pub sidebar_hover_popout: bool,
+    /// Dashboard instances panel layout: true = grid/cards, false = rows
+    #[serde(default = "default_true")]
+    pub dashboard_instances_grid: bool,
+    /// External editor command for "Open in editor..." ({path} placeholder optional)
+    #[serde(default)]
+    pub external_editor_command: String,
+    /// Rebindable editor keybinds (stored as "Ctrl+S" style strings)
+    #[serde(default)]
+    pub keybinds: EditorKeybinds,
 }
 
 fn default_true() -> bool { true }
 fn default_dashboard_tab() -> String { "dashboard".to_string() }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EditorKeybinds {
+    pub save: String,
+    pub find: String,
+    pub replace: String,
+    pub undo: String,
+    pub redo: String,
+    pub toggle_comment: String,
+    pub indent: String,
+    pub outdent: String,
+    pub move_line_up: String,
+    pub move_line_down: String,
+    pub duplicate_line_down: String,
+    pub duplicate_line_up: String,
+    pub delete_line: String,
+    pub select_line: String,
+    pub insert_line_below: String,
+    pub insert_line_above: String,
+    pub go_to_line: String,
+    pub focus_file_filter: String,
+    pub format: String,
+    pub close_tab: String,
+}
+
+impl Default for EditorKeybinds {
+    fn default() -> Self {
+        Self {
+            save: "Ctrl+S".into(),
+            find: "Ctrl+F".into(),
+            replace: "Ctrl+H".into(),
+            undo: "Ctrl+Z".into(),
+            redo: "Ctrl+Y|Ctrl+Shift+Z".into(),
+            toggle_comment: "Ctrl+/".into(),
+            indent: "Tab".into(),
+            outdent: "Shift+Tab".into(),
+            move_line_up: "Alt+Up".into(),
+            move_line_down: "Alt+Down".into(),
+            duplicate_line_down: "Shift+Alt+Down".into(),
+            duplicate_line_up: "Shift+Alt+Up".into(),
+            delete_line: "Ctrl+Shift+K".into(),
+            select_line: "Ctrl+L".into(),
+            insert_line_below: "Ctrl+Enter".into(),
+            insert_line_above: "Ctrl+Shift+Enter".into(),
+            go_to_line: "Ctrl+G".into(),
+            focus_file_filter: "Ctrl+P".into(),
+            format: "Shift+Alt+F".into(),
+            close_tab: "Ctrl+W".into(),
+        }
+    }
+}
 
 impl Default for AppState {
     fn default() -> Self {
@@ -314,6 +478,12 @@ impl Default for AppState {
             remember_last_tab: true,
             last_tab: "dashboard".to_string(),
             kube_tree_expanded: Some(false),
+            config_tree_expanded: Some(false),
+            sidebar_expanded: false,
+            sidebar_hover_popout: true,
+            dashboard_instances_grid: true,
+            external_editor_command: String::new(),
+            keybinds: EditorKeybinds::default(),
         }
     }
 }

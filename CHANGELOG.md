@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rebindable editor keybinds in Settings (defaults and reset) plus additional editor shortcuts (move/duplicate/delete line, select line, insert line above/below, format, close tab).
+- JEI-style Items browser search/grid with namespace/name/ID filtering, scale control, virtualized rows, and an item details popup (copy name/ID/namespace/texture paths/KubeJS string).
+
+### Changed
+
+- Items grid layout uses even row sizing and width-filling columns for readable labels; texture selection prefers front-facing/final-stage variants.
+
+### Fixed
+
+- Removed invalid KubeJS checker warning for `event.*` usage inside valid event callbacks.
+- Improved editor diagnostic markers with clearer error/warning line highlighting.
+
 ## [0.1.0-alpha.2] - 2026-12-21
 
 ### Added

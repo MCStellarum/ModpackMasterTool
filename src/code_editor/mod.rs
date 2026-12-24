@@ -104,6 +104,7 @@ pub struct CodeEditor {
     desired_height: f32,
     zebra_stripes: bool,
     error_lines: std::collections::BTreeSet<usize>,
+    warn_lines: std::collections::BTreeSet<usize>,
 }
 
 impl Hash for CodeEditor {
@@ -132,6 +133,7 @@ impl Default for CodeEditor {
             desired_height: 0.0,
             zebra_stripes: false,
             error_lines: std::collections::BTreeSet::new(),
+            warn_lines: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -180,22 +182,22 @@ impl CodeEditor {
         CodeEditor { numlines, ..self }
     }
 
-    /// Shift lines numbering by this value
-    ///
-    /// **Default: 0**
-    pub fn with_numlines_shift(self, numlines_shift: isize) -> Self {
-        CodeEditor {
-            numlines_shift,
-            ..self
-        }
-    }
-
     /// Show lines numbering only above zero, useful for enabling numbering since nth row
     ///
     /// **Default: false**
     pub fn with_numlines_only_natural(self, numlines_only_natural: bool) -> Self {
         CodeEditor {
             numlines_only_natural,
+            ..self
+        }
+    }
+
+    /// Shift lines numbering by this value
+    ///
+    /// **Default: 0**
+    pub fn with_numlines_shift(self, numlines_shift: isize) -> Self {
+        CodeEditor {
+            numlines_shift,
             ..self
         }
     }
@@ -210,6 +212,13 @@ impl CodeEditor {
     pub fn error_lines(self, lines: impl IntoIterator<Item = usize>) -> Self {
         CodeEditor {
             error_lines: lines.into_iter().collect(),
+            ..self
+        }
+    }
+
+    pub fn warn_lines(self, lines: impl IntoIterator<Item = usize>) -> Self {
+        CodeEditor {
+            warn_lines: lines.into_iter().collect(),
             ..self
         }
     }
@@ -312,15 +321,38 @@ impl CodeEditor {
             * 0.5
             * !(total + self.numlines_shift <= 0 && self.numlines_only_natural) as u8 as f32;
 
-        let mut layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
-            let layout_job = egui::text::LayoutJob::single_section(
-                string.to_string(),
-                egui::TextFormat::simple(
-                    egui::FontId::monospace(self.fontsize),
-                    self.theme.type_color(TokenType::Comment(true)),
-                ),
-            );
-            ui.fonts(|f| f.layout_job(layout_job))
+        let err_lines = self.error_lines.clone();
+        let warn_lines = self.warn_lines.clone();
+        let shift = self.numlines_shift;
+        let only_nat = self.numlines_only_natural;
+        let font = egui::FontId::monospace(self.fontsize);
+        let normal_col = self.theme.type_color(TokenType::Comment(true));
+        let mut line_layouter = move |ui: &egui::Ui, string: &str, _wrap_width: f32| {
+            let mut job = egui::text::LayoutJob::default();
+            let lines: Vec<&str> = string.split('\n').collect();
+            for (i, line) in lines.iter().enumerate() {
+                let n = (i as isize) + 1 + shift;
+                let line_no = (i + 1) as usize;
+                let is_err = err_lines.contains(&line_no);
+                let is_warn = warn_lines.contains(&line_no) && !is_err;
+                let (color, bg) = if is_err {
+                    (egui::Color32::from_rgb(255, 110, 110), egui::Color32::from_rgba_unmultiplied(120, 30, 30, 50))
+                } else if is_warn {
+                    (egui::Color32::from_rgb(255, 200, 110), egui::Color32::from_rgba_unmultiplied(120, 90, 20, 35))
+                } else {
+                    (normal_col, egui::Color32::TRANSPARENT)
+                };
+                let mut fmt = egui::TextFormat::simple(font.clone(), color);
+                if is_err || is_warn { fmt.background = bg; }
+                // preserve existing centering text as-is; just colorize
+                let _ = n;
+                let _ = only_nat;
+                job.append(line, 0.0, fmt);
+                if i + 1 < lines.len() {
+                    job.append("\n", 0.0, egui::TextFormat::simple(font.clone(), normal_col));
+                }
+            }
+            ui.fonts(|f| f.layout_job(job))
         };
 
         let mut line_edit = egui::TextEdit::multiline(&mut counter)
@@ -330,7 +362,7 @@ impl CodeEditor {
             .frame(false)
             .desired_rows(self.rows.max(total as usize))
             .desired_width(width)
-            .layouter(&mut layouter);
+            .layouter(&mut line_layouter);
         if self.desired_height > 0.0 {
             line_edit = line_edit.min_size(egui::vec2(width, self.desired_height));
         }
@@ -383,15 +415,35 @@ impl CodeEditor {
                                     .collect::<Vec<String>>()
                                     .join("\n");
 
-                                let mut line_layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
-                                    let layout_job = egui::text::LayoutJob::single_section(
-                                        string.to_string(),
-                                        egui::TextFormat::simple(
-                                            egui::FontId::monospace(self.fontsize),
-                                            self.theme.type_color(TokenType::Comment(true)),
-                                        ),
-                                    );
-                                    ui.fonts(|f| f.layout_job(layout_job))
+                                let err_lines = self.error_lines.clone();
+                                let warn_lines = self.warn_lines.clone();
+                                let shift = self.numlines_shift;
+                                let only_nat = self.numlines_only_natural;
+                                let font = egui::FontId::monospace(self.fontsize);
+                                let normal_col = self.theme.type_color(TokenType::Comment(true));
+                                let mut line_layouter = move |ui: &egui::Ui, string: &str, _wrap_width: f32| {
+                                    let mut job = egui::text::LayoutJob::default();
+                                    for (i, line) in string.split('\n').enumerate() {
+                                        let n = (i as isize) + 1 + shift;
+                                        let line_no = (i + 1) as usize;
+                                        let is_err = err_lines.contains(&line_no);
+                                        let is_warn = warn_lines.contains(&line_no) && !is_err;
+                                        let color = if is_err {
+                                            egui::Color32::from_rgb(255, 110, 110)
+                                        } else if is_warn {
+                                            egui::Color32::from_rgb(255, 200, 110)
+                                        } else {
+                                            normal_col
+                                        };
+                                        let mut fmt = egui::TextFormat::simple(font.clone(), color);
+                                        if is_err || is_warn { fmt.background = if is_err { egui::Color32::from_rgba_unmultiplied(120, 30, 30, 40) } else { egui::Color32::from_rgba_unmultiplied(120, 90, 20, 30) }; }
+                                        let shown = if n <= 0 && only_nat { String::new() } else { line.to_string() };
+                                        job.append(&shown, 0.0, fmt);
+                                        if i + 1 < string.split('\n').count() {
+                                            job.append("\n", 0.0, egui::TextFormat::simple(font.clone(), normal_col));
+                                        }
+                                    }
+                                    ui.fonts(|f| f.layout_job(job))
                                 };
 
                                 #[allow(clippy::cast_precision_loss)]
@@ -427,15 +479,18 @@ impl CodeEditor {
                                         .desired_width(self.desired_width)
                                         .layouter(&mut layouter);
                                     if self.desired_height > 0.0 {
-                                        editor = editor.min_size(egui::vec2(0.0, self.desired_height));
+                                        editor = editor.min_size(egui::vec2(ui.available_width().max(200.0), self.desired_height));
+                                    } else {
+                                        editor = editor.min_size(egui::vec2(ui.available_width().max(200.0), 0.0));
                                     }
                                     let output = editor.show(ui);
                                     let galley_pos = output.galley_pos;
                                     let galley = &output.galley;
-                                    if self.zebra_stripes || !self.error_lines.is_empty() {
+                                    if self.zebra_stripes || !self.error_lines.is_empty() || !self.warn_lines.is_empty() {
                                         let painter = ui.painter();
                                         let stripe_color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 4);
                                         let err_color = egui::Color32::from_rgba_unmultiplied(255, 80, 80, 28);
+                                        let warn_color = egui::Color32::from_rgba_unmultiplied(255, 190, 80, 20);
                                         let mut line_no = 0usize;
                                         for (row_idx, row) in galley.rows.iter().enumerate() {
                                             let draw_line = row_idx == 0 || galley.rows.get(row_idx.saturating_sub(1)).map(|r| r.ends_with_newline).unwrap_or(false);
@@ -447,12 +502,22 @@ impl CodeEditor {
                                                     egui::pos2(output.response.rect.min.x, y),
                                                     egui::pos2(output.response.rect.max.x, y + h),
                                                 );
-                                                if self.zebra_stripes && line_no % 2 == 1 && !self.error_lines.contains(&one_based) {
+                                                let is_err = self.error_lines.contains(&one_based);
+                                                let is_warn = self.warn_lines.contains(&one_based) && !is_err;
+                                                if self.zebra_stripes && line_no % 2 == 1 && !is_err && !is_warn {
                                                     painter.rect_filled(rect, 0.0, stripe_color);
                                                 }
-                                                if self.error_lines.contains(&one_based) {
+                                                if is_warn {
+                                                    painter.rect_filled(rect, 0.0, warn_color);
+                                                    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 190, 80, 90)), egui::StrokeKind::Inside);
+                                                    let marker = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 4.0, rect.max.y));
+                                                    painter.rect_filled(marker, 0.0, egui::Color32::from_rgb(255, 190, 90));
+                                                }
+                                                if is_err {
                                                     painter.rect_filled(rect, 0.0, err_color);
-                                                    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 90, 90, 90)), egui::StrokeKind::Inside);
+                                                    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 90, 90, 110)), egui::StrokeKind::Inside);
+                                                    let marker = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 4.0, rect.max.y));
+                                                    painter.rect_filled(marker, 0.0, egui::Color32::from_rgb(255, 90, 90));
                                                 }
                                                 line_no += 1;
                                             }
